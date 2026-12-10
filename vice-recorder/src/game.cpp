@@ -42,6 +42,20 @@ namespace vice::game
         const unsigned char kUpdateEntry[7] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53};
         constexpr unsigned char kOurPauseBit = 0x40;
 
+        // The camera frame the game draws with comes from here (the active
+        // director's frame, or the cached one): replaced while we own the camera.
+        constexpr std::uintptr_t kGetFrameRva = 0x53AAF60;
+        const unsigned char kGetFrameEntry[14] = {0x56, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0x42, 0x65, 0x51, 0x04, 0x00};
+        constexpr std::size_t kFrameBytes = 0x160; // frames sit 0x160 apart in the director
+        using GetFrameFn = const void* (*)(int);
+        GetFrameFn g_getFrameOriginal = nullptr;
+        std::atomic<bool> g_frameDetoured{false};
+        std::mutex g_overrideLock;
+        float g_overrideRows[4][4] = {};
+        float g_overrideFov = 0.0f;
+        std::atomic<ULONGLONG> g_overrideAt{0};
+        std::atomic<std::uint64_t> g_frameCalls{0};
+
         std::uintptr_t R(const char* name)
         {
             const auto it = g_rva.find(name);
@@ -266,6 +280,14 @@ namespace vice::game
             std::memcpy(before, rows, sizeof(rows));
             const float fovBefore = fov;
             fn(rows, fov);
+            const bool moved = std::memcmp(before, rows, sizeof(rows)) != 0 || fov != fovBefore;
+            if (moved)
+            {
+                std::lock_guard<std::mutex> lock(g_overrideLock);
+                std::memcpy(g_overrideRows, rows, sizeof(rows));
+                g_overrideFov = fov;
+                g_overrideAt = GetTickCount64();
+            }
             if (std::memcmp(before, rows, sizeof(rows)) != 0)
                 Write(mat, rows);
             if (fov != fovBefore)
@@ -274,6 +296,31 @@ namespace vice::game
 
     // In place of the callee: runs it, keeps its results, then ViceCameraAfter.
     // (MSVC has no inline assembly on x64: this is in hook.asm.)
+
+    namespace
+    {
+        // In place of the game's frame getter: its frame, with our matrix and FOV
+        // while the recorder owns the camera (set in the last quarter second).
+        const void* ViceGetFrame(int which)
+        {
+            const void* frame = g_getFrameOriginal(which);
+            g_frameCalls.fetch_add(1, std::memory_order_relaxed);
+            const ULONGLONG at = g_overrideAt.load(std::memory_order_relaxed);
+            if (!at || GetTickCount64() - at > 250 || !frame)
+                return frame;
+            alignas(64) thread_local unsigned char mine[2][kFrameBytes];
+            unsigned char* out = mine[which ? 1 : 0];
+            if (!ReadBytes(reinterpret_cast<std::uintptr_t>(frame), out, kFrameBytes))
+                return frame;
+            {
+                std::lock_guard<std::mutex> lock(g_overrideLock);
+                std::memcpy(out, g_overrideRows, sizeof(g_overrideRows));
+                if (g_overrideFov > 1.0f)
+                    std::memcpy(out + 0x50, &g_overrideFov, 4);
+            }
+            return out;
+        }
+    }
 
     bool Install()
     {
@@ -296,6 +343,15 @@ namespace vice::game
             return false;
         }
         g_viceCameraOriginal = original;
+        std::uintptr_t frameOriginal = 0;
+        if (Detour(g_base + kGetFrameRva, kGetFrameEntry, sizeof(kGetFrameEntry), 9, reinterpret_cast<std::uintptr_t>(&ViceGetFrame), frameOriginal))
+        {
+            g_getFrameOriginal = reinterpret_cast<GetFrameFn>(frameOriginal);
+            g_frameDetoured = true;
+            log::Line("game: camera frame hook placed (the drawn camera)");
+        }
+        else
+            log::Line("game: the camera frame hook could not be placed; the drawn camera will not follow");
         char text[128];
         std::snprintf(text, sizeof(text), "game: found at 0x%llx; camera hook placed", static_cast<unsigned long long>(g_base));
         log::Line(text);
@@ -411,6 +467,7 @@ namespace vice::game
         return Write(entity + R("ped_right_vec"), raw);
     }
 
+    std::uint64_t FrameCalls() { return g_frameCalls.load(); }
     std::uint64_t CameraCalls() { return g_cameraCalls.load(); }
     int PhysicsMatrixOffset() { return g_physOffset.load(); }
 

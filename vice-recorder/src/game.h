@@ -66,5 +66,6 @@ namespace vice::game
     // Diagnostics: camera hook calls so far; where (if anywhere) the physics
     // instance keeps its own matrix (-1 not looked yet, -2 not found).
     std::uint64_t CameraCalls();
+    std::uint64_t FrameCalls(); // the drawn camera's frame asked for (0: that hook is not in)
     int PhysicsMatrixOffset();
 }

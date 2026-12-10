@@ -14,6 +14,7 @@
 #include "log.h"
 #include "vice_api.h"
 #include "probe.h"
+#include "game.h"
 
 #include <Windows.h>
 
@@ -198,6 +199,19 @@ namespace
                 lastAt = now;
             }
             ImGui::Text("Camera hook: %.0f calls/s (%llu in all)", rate, static_cast<unsigned long long>(p.cameraCalls));
+            {
+                static std::uint64_t lastFrames = 0;
+                static ULONGLONG lastFrameAt = 0;
+                static float frameRate = 0.0f;
+                const std::uint64_t frames = vice::game::FrameCalls();
+                if (now - lastFrameAt >= 1000)
+                {
+                    frameRate = lastFrameAt ? (frames - lastFrames) * 1000.0f / static_cast<float>(now - lastFrameAt) : 0.0f;
+                    lastFrames = frames;
+                    lastFrameAt = now;
+                }
+                ImGui::Text("Drawn camera asked: %.0f /s", frameRate);
+            }
             ImGui::Text("World held: %s   entities to pose: %u", p.holding ? "yes" : "no", p.posed);
             ImGui::Text("Physics matrix: %s", p.physicsOffset >= 0 ? "found" : p.physicsOffset == -1 ? "not looked yet" : "not found");
             bool hold = p.holdWorld;
