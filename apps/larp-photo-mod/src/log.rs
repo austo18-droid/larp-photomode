@@ -23,7 +23,7 @@ static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 pub fn line(text: &str) {
     let mut f = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if f.is_none() {
-        *f = std::fs::File::create(folder().join("LarpPhoto.log")).ok();
+        *f = std::fs::File::create(folder().join(if cfg!(feature = "save-only") { "PhotoStudioSave.log" } else { "LarpPhoto.log" })).ok();
     }
     if let Some(file) = f.as_mut() {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());

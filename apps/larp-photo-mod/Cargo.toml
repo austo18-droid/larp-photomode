@@ -32,5 +32,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[features]
+# The built-in photo mode's save fix alone (PhotoStudioSave.dll): no
+# photo mode, no input or camera hooks.
+save-only = []
+
 [lints]
 workspace = true

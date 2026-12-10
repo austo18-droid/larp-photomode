@@ -169,6 +169,17 @@ pub fn install() {
     // Larp maps the game after it loads its mods: look for it for up to ten minutes.
     for _ in 0..3000 {
         if let Some(base) = find() {
+            if cfg!(feature = "save-only") {
+                // SAFETY: the game's code, checked byte for byte; the replacement has the
+                // wrapper's signature.
+                let shot = unsafe { crate::hook::detour(base + SHOT_RVA, &SHOT_ENTRY, &[], take_screenshot as usize) };
+                log::line(if shot.is_some() {
+                    "game: found; screenshots the game asks for are saved to Pictures\\Larp Photos"
+                } else {
+                    "game: found, but the screenshot hook could not be placed (LarpPhoto.dll loaded too?)"
+                });
+                return;
+            }
             BASE.store(base, Ordering::Release);
             // SAFETY: the game's code, checked byte for byte; the hook keeps the callee's
             // registers and results.

@@ -41,6 +41,7 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
     if reason == DLL_PROCESS_ATTACH {
         MODULE.store(module.0 as usize, std::sync::atomic::Ordering::Release);
         // Import entries only, no loader calls.
+        #[cfg(not(feature = "save-only"))]
         input::wrap_imports();
         let _ = std::thread::Builder::new().name("larp-photo".into()).spawn(start);
     }
@@ -48,7 +49,11 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
 }
 
 fn start() {
+    #[cfg(feature = "save-only")]
+    log::line("PhotoStudioSave loaded (saves the built-in photo mode's pictures)");
+    #[cfg(not(feature = "save-only"))]
     log::line("LarpPhoto loaded (photo mode: F8, or R1 + D-pad Right)");
+    #[cfg(not(feature = "save-only"))]
     input::install();
     std::thread::Builder::new().name("larp-photo-gpu".into()).spawn(present::install).ok();
     game::install();
