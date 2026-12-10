@@ -70,6 +70,8 @@ namespace vice
     };
 
     void SetHoldWorld(bool hold);
+    // A key's state as ReShade reads it (once ReShade is in, the recorder's keys come from here).
+    void SetKeyDown(int vk, bool down);
 
     // All of these take the recorder's lock themselves.
     PanelState GetPanelState();

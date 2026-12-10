@@ -54,13 +54,26 @@ namespace
         return t;
     }
 
+    // Keys through ReShade: with its overlay open ReShade hides them from
+    // GetAsyncKeyState, so the recorder's keys are read here, once a frame.
+    void ReadKeys(effect_runtime* runtime)
+    {
+        if (runtime->is_key_pressed(VK_F6))
+            g_shown = !g_shown;
+        if (runtime->is_key_pressed(VK_F4))
+        {
+            if (runtime->is_key_down(VK_SHIFT))
+                vice::SaveBufferNow();
+            else
+                vice::ToggleRecording();
+        }
+        const int keys[] = {'W', 'A', 'S', 'D', 'Q', 'E', 'R', 'F', VK_SHIFT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN};
+        for (int k : keys)
+            vice::SetKeyDown(k, runtime->is_key_down(k));
+    }
+
     void DrawPanel(effect_runtime*)
     {
-        static bool f6 = false;
-        const bool f6Now = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
-        if (f6Now && !f6)
-            g_shown = !g_shown;
-        f6 = f6Now;
         if (!g_shown || vice::ExportRunning() && !ImGui::GetIO().WantCaptureMouse)
         {
             // While exporting the panel stays out of the way, except its progress.
@@ -306,6 +319,7 @@ namespace
 
     void OnOverlay(effect_runtime* runtime)
     {
+        ReadKeys(runtime);
         DrawIndicator();
         DrawPanel(runtime);
     }
@@ -330,5 +344,5 @@ namespace vice::ui
 }
 
 // Shown in ReShade's add-on list.
-extern "C" __declspec(dllexport) const char* NAME = "Vice Editor";
+extern "C" __declspec(dllexport) const char* NAME = "Vice Recorder"; // the editor core is "Vice Editor"
 extern "C" __declspec(dllexport) const char* DESCRIPTION = "GTA VI replay recorder, world, lens and export panel (F6).";

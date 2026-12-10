@@ -569,7 +569,15 @@ namespace
 
     // --- Free camera (keyboard) ------------------------------------------------
 
-    bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+    std::atomic<bool> g_keysFromReShade{false};
+    std::atomic<bool> g_keys[256];
+
+    bool Down(int vk)
+    {
+        if (g_keysFromReShade.load(std::memory_order_relaxed))
+            return vk >= 0 && vk < 256 && g_keys[vk].load(std::memory_order_relaxed);
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
 
     void FlyFreeCam(float dt)
     {
@@ -1280,8 +1288,9 @@ namespace
     {
         static ULONGLONG lastSample = 0;
         static bool f4 = false;
-        // F4: record; Shift+F4: save the buffer (the editor's own keys go through it).
-        const bool f4Now = Down(VK_F4);
+        // F4: record; Shift+F4: save the buffer. Once ReShade is in, its overlay
+        // reads these keys (reshade_ui.cpp).
+        const bool f4Now = !g_keysFromReShade.load() && Down(VK_F4);
         if (f4Now && !f4 && !g_playing)
         {
             if (Down(VK_SHIFT))
@@ -1433,6 +1442,13 @@ namespace vice
         p.physicsOffset = vice::game::PhysicsMatrixOffset();
         p.posed = static_cast<std::uint32_t>(g_restore.size());
         return p;
+    }
+
+    void SetKeyDown(int vk, bool down)
+    {
+        g_keysFromReShade.store(true, std::memory_order_relaxed);
+        if (vk >= 0 && vk < 256)
+            g_keys[vk].store(down, std::memory_order_relaxed);
     }
 
     void SetHoldWorld(bool hold)
