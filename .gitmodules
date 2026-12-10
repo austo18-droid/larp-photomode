@@ -1,0 +1,3 @@
+[submodule "vice-editor/external/reshade"]
+	path = vice-editor/external/reshade
+	url = https://github.com/crosire/reshade.git

@@ -1,0 +1,86 @@
+name: Vice Editor build
+
+# Builds the replay editor for GTA VI on Larp: the editor core and its ReShade
+# add-on (from Redemption Editor, GPL-3.0) and the GTA VI recorder. FFmpeg is
+# built once with vcpkg and kept in the Actions cache.
+on:
+  push:
+    branches: [photo-mode]
+    paths: ['vice-editor/**', 'vice-recorder/**', '.github/workflows/vice-editor.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: FFmpeg cache
+        id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: vice-editor/external/ffmpeg/installed
+          key: ffmpeg-${{ hashFiles('vice-editor/external/ffmpeg/vcpkg.json', 'vice-editor/external/ffmpeg/triplets/*') }}
+
+      - name: Build FFmpeg with vcpkg (first run only)
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        shell: cmd
+        env:
+          VCPKG_MAX_CONCURRENCY: '4'
+        run: |
+          git -C "%VCPKG_INSTALLATION_ROOT%" fetch -q --unshallow 2>nul
+          call vice-editor\tools\ffmpeg\install_ffmpeg.bat "%VCPKG_INSTALLATION_ROOT%" D:\re-vcpkg
+          if errorlevel 1 exit /b 1
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build the editor core, its ReShade add-on and the overlay host
+        shell: cmd
+        working-directory: vice-editor
+        run: |
+          msbuild ReplayEditor.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m /v:m || exit /b 1
+          msbuild ReplayEditorLoader.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m /v:m || exit /b 1
+          msbuild RedemptionEditorHost.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m /v:m || exit /b 1
+
+      - name: Build the GTA VI recorder
+        if: hashFiles('vice-recorder/ViceRecorder.vcxproj') != ''
+        shell: cmd
+        working-directory: vice-recorder
+        run: msbuild ViceRecorder.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m /v:m
+
+      - name: Lay out the package
+        shell: bash
+        run: |
+          set -e
+          out=package
+          mkdir -p "$out/bin" "$out/mods"
+          ls -la vice-editor/bin/Release || true
+          cp -r vice-editor/bin/Release/RedemptionEditor "$out/bin/" 2>/dev/null || true
+          cp vice-editor/bin/Release/RedemptionEditorCore.dll "$out/bin/"
+          cp vice-editor/bin/Release/RedemptionEditor.addon64 "$out/bin/"
+          cp vice-editor/bin/Release/RedemptionEditorHost.dll "$out/bin/" 2>/dev/null || true
+          if [ -f vice-recorder/bin/Release/ViceRecorder.dll ]; then cp vice-recorder/bin/Release/ViceRecorder.dll "$out/mods/"; fi
+          find "$out" -type f | head -100
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vice-editor-${{ github.sha }}
+          path: package/
+          retention-days: 30
+
+      - name: Publish to the vice-builds branch
+        shell: bash
+        run: |
+          cd package
+          git init -q -b vice-builds
+          git config user.name "vice-build"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Vice Editor from ${GITHUB_SHA}"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" vice-builds
