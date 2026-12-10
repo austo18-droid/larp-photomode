@@ -1,14 +1,15 @@
 //! Input: Larp reads pads through SDL3 when `SDL3.dll` is beside it (the
 //! DualSense and DualShock), else with `XInputGetState`, and keys with
 //! `GetAsyncKeyState`. XInput and the keys go through larp.exe's import
-//! table; SDL's functions are looked up with `GetProcAddress`, also an
-//! import, so wrapping that hands Larp our wrappers of
-//! `SDL_GetGamepadButton` and `SDL_GetGamepadAxis`. Those record what Larp
-//! reads (photo mode's view of the pad) and, while photo mode takes the
-//! input, give Larp an idle pad. A thread of ours runs photo mode's input
+//! table; SDL's functions Larp keeps in a table of its own, found in
+//! memory (see [`wrap_sdl_table`]), whose `SDL_GetGamepadButton` and
+//! `SDL_GetGamepadAxis` are pointed at ours. Those record what Larp reads
+//! (photo mode's view of the pad) and, while photo mode takes the input,
+//! give Larp an idle pad. (Wrapping `GetProcAddress` instead hid the pad
+//! from Menyoo, which hooks SDL through it too.) A thread of ours runs photo mode's input
 //! about 125 times a second.
 
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -60,11 +61,9 @@ unsafe extern "system" fn xinput_hook(slot: u32, state: *mut XINPUT_STATE) -> u3
     r
 }
 
-static GETPROC: AtomicUsize = AtomicUsize::new(0);
 static SDL_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static SDL_AXIS: AtomicUsize = AtomicUsize::new(0);
 
-type GetProcFn = unsafe extern "system" fn(*mut c_void, *const u8) -> usize;
 type SdlButtonFn = unsafe extern "C" fn(*mut c_void, c_int) -> bool;
 type SdlAxisFn = unsafe extern "C" fn(*mut c_void, c_int) -> i16;
 
@@ -114,27 +113,57 @@ unsafe extern "C" fn sdl_axis(pad: *mut c_void, axis: c_int) -> i16 {
     if BLOCK.load(Ordering::Relaxed) { 0 } else { v }
 }
 
-unsafe extern "system" fn getproc_hook(module: *mut c_void, name: *const u8) -> usize {
-    // SAFETY: the import as it was.
-    let f: GetProcFn = unsafe { std::mem::transmute(GETPROC.load(Ordering::Acquire)) };
-    let r = unsafe { f(module, name) };
-    // Names, not ordinals (an ordinal is below 0x10000).
-    if r != 0 && name as usize > 0xFFFF {
-        // SAFETY: a terminated name, as GetProcAddress takes.
-        match unsafe { CStr::from_ptr(name.cast()) }.to_bytes() {
-            b"SDL_GetGamepadButton" => {
-                SDL_BUTTON.store(r, Ordering::Release);
-                log::line("input: SDL_GetGamepadButton wrapped (pads through SDL)");
-                return sdl_button as usize;
-            }
-            b"SDL_GetGamepadAxis" => {
-                SDL_AXIS.store(r, Ordering::Release);
-                return sdl_axis as usize;
-            }
-            _ => {}
-        }
+/// Larp keeps SDL's functions in one table, in this order: ...,
+/// `SDL_GetGamepadName`, `SDL_GetGamepadButton`, `SDL_GetGamepadAxis`,
+/// `SDL_RumbleGamepad`. Menyoo may already have pointed the two in the
+/// middle at its own wrappers; the name and rumble entries stay SDL's own,
+/// so they anchor the search. Every copy found has its middle two pointed
+/// at ours, which call what was there: Menyoo keeps seeing the pad.
+fn wrap_sdl_table() -> usize {
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
+    use windows::core::{s, w};
+    // SAFETY: plain queries of a loaded module.
+    let (name, rumble) = unsafe {
+        let Ok(sdl) = GetModuleHandleW(w!("SDL3.dll")) else { return 0 };
+        let name = GetProcAddress(sdl, s!("SDL_GetGamepadName")).map_or(0, |f| f as usize);
+        let rumble = GetProcAddress(sdl, s!("SDL_RumbleGamepad")).map_or(0, |f| f as usize);
+        (name, rumble)
+    };
+    if name == 0 || rumble == 0 {
+        return 0;
     }
-    r
+    let ours = [sdl_button as usize, sdl_axis as usize];
+    let mut found = 0;
+    let mut at = 0x1_0000usize;
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    while at < 0x7FFF_FFFF_0000 {
+        // SAFETY: a query.
+        if unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let base = m.BaseAddress as usize;
+        let size = m.RegionSize;
+        // Larp's heap and thread stacks: private, read-write, not the game's huge pools.
+        if m.State == MEM_COMMIT && m.Type == MEM_PRIVATE && m.Protect == PAGE_READWRITE && size <= 256 << 20 {
+            // SAFETY: a committed read-write region, read as u64s.
+            let words = unsafe { std::slice::from_raw_parts(base as *const AtomicUsize, size / 8) };
+            for i in 0..words.len().saturating_sub(3) {
+                if words[i].load(Ordering::Relaxed) == name && words[i + 3].load(Ordering::Relaxed) == rumble {
+                    for (k, (slot, keep)) in [(&words[i + 1], &SDL_BUTTON), (&words[i + 2], &SDL_AXIS)].into_iter().enumerate() {
+                        let was = slot.load(Ordering::Acquire);
+                        if was != ours[k] && was != 0 {
+                            keep.store(was, Ordering::Release);
+                            slot.store(ours[k], Ordering::Release);
+                        }
+                    }
+                    found += 1;
+                }
+            }
+        }
+        at = base + size.max(0x1000);
+    }
+    found
 }
 
 /// SDL's pads as photo mode reads them.
@@ -229,7 +258,19 @@ fn focused() -> bool {
 }
 
 fn poll() {
+    let mut next_look = Instant::now() + Duration::from_secs(5);
+    let mut wrapped = 0;
     loop {
+        // SDL's table: looked for once Larp (and Menyoo) have set it up, then
+        // checked now and then in case it was pointed elsewhere again.
+        if Instant::now() >= next_look {
+            let n = wrap_sdl_table();
+            if n != wrapped {
+                log::line(&format!("input: Larp's SDL gamepad functions wrapped ({n} table(s))"));
+                wrapped = n;
+            }
+            next_look = Instant::now() + Duration::from_secs(if n == 0 { 3 } else { 10 });
+        }
         let mut pads = sdl_pads();
         for slot in 0..4 {
             let mut s = XINPUT_STATE::default();
@@ -274,12 +315,6 @@ pub fn wrap_imports() {
                 log::line("input: GetAsyncKeyState wrapped");
             } else {
                 log::line("input: GetAsyncKeyState not found in larp.exe's imports");
-            }
-            if let Some(f) = crate::hook::import(exe, "kernel32.dll", "GetProcAddress", getproc_hook as usize) {
-                GETPROC.store(f, Ordering::Release);
-                log::line("input: GetProcAddress wrapped (for SDL's pads)");
-            } else {
-                log::line("input: GetProcAddress not found in larp.exe's imports; SDL pads are not seen");
             }
         }
     }

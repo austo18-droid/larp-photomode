@@ -40,7 +40,7 @@ static MODULE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         MODULE.store(module.0 as usize, std::sync::atomic::Ordering::Release);
-        // Before Larp looks up SDL's functions: import entries only, no loader calls.
+        // Import entries only, no loader calls.
         input::wrap_imports();
         let _ = std::thread::Builder::new().name("larp-photo".into()).spawn(start);
     }
