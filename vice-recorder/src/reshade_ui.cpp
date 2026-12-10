@@ -289,6 +289,10 @@ namespace
             bool hold = p.holdWorld;
             if (ImGui::Checkbox("Hold the world in playback", &hold))
                 vice::SetHoldWorld(hold);
+            int bit = vice::game::HoldBit() == 0x40 ? 1 : 0;
+            const char* bits[] = {"with the photo mode's pause (0x80)", "with pause bit 0x40 (froze the camera)"};
+            if (ImGui::Combo("##holdbit", &bit, bits, 2))
+                vice::game::SetHoldBit(bit ? 0x40 : 0x80);
             if (vice::probe::Running())
                 ImGui::TextDisabled("Probing... (results in ViceRecorder.log)");
             else if (ImGui::Button("Probe camera and nearest car"))

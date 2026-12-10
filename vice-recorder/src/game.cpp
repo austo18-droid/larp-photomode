@@ -41,7 +41,10 @@ namespace vice::game
         const unsigned char kCalleeEntry[11] = {0x48, 0x83, 0xEC, 0x48, 0x83, 0x3D, 0x75, 0xE5, 0x60, 0x0A, 0x00};
         constexpr std::uintptr_t kUpdateRva = 0xA81940;
         const unsigned char kUpdateEntry[7] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53};
-        constexpr unsigned char kOurPauseBit = 0x40;
+        // The pause reason bit the world is held with: 0x80 is the photo mode's
+        // (its camera keeps moving, full detail); 0x40 froze the drawn camera.
+        std::atomic<unsigned char> g_holdBit{0x80};
+        unsigned char g_heldWith = 0;
 
         // The camera frame the game draws with comes from here (the active
         // director's frame, or the cached one): replaced while we own the camera.
@@ -555,6 +558,9 @@ namespace vice::game
     static bool g_holding = false;
     bool Holding() { return g_holding; }
 
+    void SetHoldBit(unsigned char bit) { g_holdBit = bit; }
+    unsigned char HoldBit() { return g_holdBit.load(); }
+
     void Hold(bool on)
     {
         bool& holding = g_holding;
@@ -563,9 +569,12 @@ namespace vice::game
         holding = on;
         auto* byte = reinterpret_cast<volatile char*>(g_base + R("g_is_game_paused"));
         if (on)
-            _InterlockedOr8(byte, static_cast<char>(kOurPauseBit));
+        {
+            g_heldWith = g_holdBit.load();
+            _InterlockedOr8(byte, static_cast<char>(g_heldWith));
+        }
         else
-            _InterlockedAnd8(byte, static_cast<char>(~kOurPauseBit));
+            _InterlockedAnd8(byte, static_cast<char>(~g_heldWith));
         log::Line(on ? "game: world held" : "game: world let go");
     }
 }

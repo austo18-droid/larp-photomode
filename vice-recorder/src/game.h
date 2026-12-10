@@ -64,6 +64,8 @@ namespace vice::game
 
     // The world held still with a pause bit of our own (0x40; photo mode uses 0x80).
     void Hold(bool on);
+    void SetHoldBit(unsigned char bit); // 0x80 (photo mode's, default) or 0x40
+    unsigned char HoldBit();
     bool Holding();
 
     // Diagnostics: camera hook calls so far; where (if anywhere) the physics
