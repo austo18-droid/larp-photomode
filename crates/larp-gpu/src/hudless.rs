@@ -120,6 +120,26 @@ pub(crate) const CARD_COPY: &str =
 /// each with their shader hashes: the interface is in the copy if one of
 /// them draws it before the composite, and the hashes say whether the
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
+/// Photo mode (`larp_photo`): `shown` joins the ring of textures the title
+/// presents, so its interface composite is found without frame generation.
+pub(crate) fn note_shown(shown: &ID3D12Resource) {
+    let at = shown.as_raw() as usize;
+    if SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == at) {
+        return;
+    }
+    SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(at, Ordering::Relaxed);
+}
+
+/// Photo mode with the interface hidden: whether a one-triangle draw of
+/// `pipeline` into `target` is the title's interface composite into a
+/// texture it presents (the draw is then left out).
+pub(crate) fn is_interface_composite(target: This, pipeline: &HostPipeline) -> bool {
+    let Some(texture) = crate::resource::host_resource(target) else { return false };
+    let shown = texture.as_raw() as usize;
+    SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown)
+        && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash))
+}
+
 pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;

@@ -1,0 +1,16 @@
+[package]
+name = "larp-photo"
+description = "Photo mode: a free camera over a frozen world, and stills made of many frames (supersampling, later lens and shutter)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies on purpose: the hooks (`apps/larp`), the input
+# (`larp-hle`) and the present path (`larp-gpu`) all call into this crate's
+# state, so it sits below all three, and its logic tests on any host.
+[dependencies]
+
+[lints]
+workspace = true

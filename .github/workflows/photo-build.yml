@@ -1,0 +1,38 @@
+name: Photo mode build
+
+# Builds larp.exe with photo mode on every push to the photo-mode branch
+# (or by hand from the Actions tab) and keeps it as a downloadable artifact.
+on:
+  push:
+    branches: [photo-mode]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Photo mode tests
+        run: cargo test -p larp-photo
+
+      - name: Build larp (release)
+        run: cargo build --release -p larp
+
+      - name: Keep larp.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-photo-mode-${{ github.sha }}
+          path: |
+            target/release/larp.exe
+            target/release/larp.pdb
+          if-no-files-found: error
+          retention-days: 30

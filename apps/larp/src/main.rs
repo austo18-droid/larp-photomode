@@ -17,6 +17,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod photo;
 mod pieces;
 mod run;
 mod shader;

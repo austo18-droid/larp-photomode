@@ -585,6 +585,26 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     (held, pad_buttons, raw_vks)
 }
 
+/// Photo mode's share of a poll (`larp_photo`): F8 or R1 + d-pad right
+/// opens and closes it; while it is on it takes every pad and key.
+fn photo_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+    let pads: Vec<larp_photo::Pad> = pads
+        .iter()
+        .flatten()
+        .map(|p| larp_photo::Pad {
+            buttons: p.buttons,
+            left_trigger: p.left_trigger,
+            right_trigger: p.right_trigger,
+            left_x: p.left_x,
+            left_y: p.left_y,
+            right_x: p.right_x,
+            right_y: p.right_y,
+        })
+        .collect();
+    let vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    larp_photo::with(|p| p.input(&pads, &vks, Instant::now()))
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
@@ -1006,7 +1026,9 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        // Photo mode (`larp_photo`) first: while it is on, neither the
+        // settings menu nor the title sees the input.
+        let blocked = photo_input(&pads, &keys) || menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
