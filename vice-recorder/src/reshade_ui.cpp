@@ -277,7 +277,8 @@ namespace
                     lastFrames = frames;
                     lastFrameAt = now;
                 }
-                ImGui::Text("Drawn camera asked: %.0f /s", frameRate);
+                ImGui::Text("Drawn camera asked: %.0f /s, copies given ours: %llu", frameRate,
+                    static_cast<unsigned long long>(vice::game::CopiesPatched()));
                 ImGui::TextWrapped("%s", vice::game::CameraSources().c_str());
             }
             ImGui::Text("World held: %s   entities to pose: %u", p.holding ? "yes" : "no", p.posed);

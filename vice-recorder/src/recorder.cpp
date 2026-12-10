@@ -570,6 +570,8 @@ namespace
             const Sample& s = g_clip->samples[a.first + i];
             if (!g_restore.count(s.entity) || !StillThere(s.entity))
                 continue; // not alive (or another model) now
+            if (s.kind == static_cast<std::uint8_t>(vice::game::Kind::Object))
+                continue; // props: many ride on vehicles (cargo); posed apart they fly off
             const auto other = later.find(s.entity);
             const Matrix m = other != later.end() ? Blend(s.matrix, other->second->matrix, u) : s.matrix;
             vice::game::WriteMatrix(static_cast<std::uintptr_t>(s.entity), m, s.kind == static_cast<std::uint8_t>(vice::game::Kind::Vehicle));

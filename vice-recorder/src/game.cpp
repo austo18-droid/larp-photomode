@@ -59,6 +59,15 @@ namespace vice::game
         float g_overrideFov = 0.0f;
         std::atomic<ULONGLONG> g_overrideAt{0};
         std::atomic<std::uint64_t> g_frameCalls{0};
+        // The game's camera frame copy (dst, src): every snapshot of the live
+        // frame (the renderer's included) goes through it; ours goes into the
+        // copies of the frames the getter hands out.
+        constexpr std::uintptr_t kCopyFrameRva = 0x53AF8B0;
+        const unsigned char kCopyFrameEntry[10] = {0x48, 0x83, 0xEC, 0x78, 0xC5, 0x78, 0x29, 0x64, 0x24, 0x60};
+        using CopyFrameFn = void* (*)(void*, const void*);
+        CopyFrameFn g_copyFrameOriginal = nullptr;
+        std::atomic<std::uintptr_t> g_liveFrame[2] = {};
+        std::atomic<std::uint64_t> g_copiesPatched{0};
         struct Drawn
         {
             float rows[4][4] = {};
@@ -330,6 +339,7 @@ namespace vice::game
         {
             const void* frame = g_getFrameOriginal(which);
             g_frameCalls.fetch_add(1, std::memory_order_relaxed);
+            g_liveFrame[which ? 1 : 0].store(reinterpret_cast<std::uintptr_t>(frame), std::memory_order_relaxed);
             // The game's own drawn camera, kept for recording (before ours goes in).
             if (frame)
             {
@@ -364,6 +374,42 @@ namespace vice::game
         }
     }
 
+    namespace
+    {
+        bool OverrideNow(float (&rows)[4][4], float& fov)
+        {
+            const ULONGLONG at = g_overrideAt.load(std::memory_order_relaxed);
+            if (!at || GetTickCount64() - at > 250)
+                return false;
+            std::lock_guard<std::mutex> lock(g_overrideLock);
+            std::memcpy(rows, g_overrideRows, sizeof(rows));
+            fov = g_overrideFov;
+            return true;
+        }
+
+        void* ViceCopyFrame(void* dst, const void* src)
+        {
+            void* out = g_copyFrameOriginal(dst, src);
+            const auto from = reinterpret_cast<std::uintptr_t>(src);
+            if (!dst || !from)
+                return out;
+            const bool live = from == g_liveFrame[0].load(std::memory_order_relaxed) ||
+                from == g_liveFrame[1].load(std::memory_order_relaxed) || (g_base && from == g_base + R("cam_mat_base"));
+            float rows[4][4];
+            float fov = 0.0f;
+            if (live && OverrideNow(rows, fov))
+            {
+                WriteBytes(reinterpret_cast<std::uintptr_t>(dst), rows, sizeof(rows));
+                if (fov > 1.0f)
+                    WriteBytes(reinterpret_cast<std::uintptr_t>(dst) + 0x50, &fov, 4);
+                g_copiesPatched.fetch_add(1, std::memory_order_relaxed);
+            }
+            return out;
+        }
+    }
+
+    std::uint64_t CopiesPatched() { return g_copiesPatched.load(); }
+
     bool Install()
     {
         LoadRvas();
@@ -394,6 +440,14 @@ namespace vice::game
         }
         else
             log::Line("game: the camera frame hook could not be placed; the drawn camera will not follow");
+        std::uintptr_t copyOriginal = 0;
+        if (Detour(g_base + kCopyFrameRva, kCopyFrameEntry, sizeof(kCopyFrameEntry), 0, reinterpret_cast<std::uintptr_t>(&ViceCopyFrame), copyOriginal))
+        {
+            g_copyFrameOriginal = reinterpret_cast<CopyFrameFn>(copyOriginal);
+            log::Line("game: camera frame copy hook placed");
+        }
+        else
+            log::Line("game: the camera frame copy hook could not be placed");
         char text[128];
         std::snprintf(text, sizeof(text), "game: found at 0x%llx; camera hook placed", static_cast<unsigned long long>(g_base));
         log::Line(text);
