@@ -72,6 +72,8 @@ namespace vice
     void SetHoldWorld(bool hold);
     // A key's state as ReShade reads it (once ReShade is in, the recorder's keys come from here).
     void SetKeyDown(int vk, bool down);
+    // Presses of a key since the last call (from the keyboard hook), -1 if that hook is not in.
+    int TakePresses(int vk);
 
     // All of these take the recorder's lock themselves.
     PanelState GetPanelState();

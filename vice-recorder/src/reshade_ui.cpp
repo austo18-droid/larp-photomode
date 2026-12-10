@@ -100,24 +100,19 @@ namespace
     // GetAsyncKeyState, so the recorder's keys are read here, once a frame.
     void ReadKeys(effect_runtime* runtime)
     {
-        // A tap shorter than a frame can slip past ReShade's per-frame state;
-        // the key's async state is looked at too (it works with the menu closed).
-        static bool f6Was = false, f4Was = false;
-        const bool f6Async = (GetAsyncKeyState(VK_F6) & 0x8000) != 0, f4Async = (GetAsyncKeyState(VK_F4) & 0x8000) != 0;
-        const bool f6 = runtime->is_key_pressed(VK_F6) || (f6Async && !f6Was && !runtime->is_key_down(VK_F6));
-        const bool f4 = runtime->is_key_pressed(VK_F4) || (f4Async && !f4Was && !runtime->is_key_down(VK_F4));
-        f6Was = f6Async || runtime->is_key_down(VK_F6);
-        f4Was = f4Async || runtime->is_key_down(VK_F4);
-        // One press can be seen twice (async a frame before ReShade): a second
-        // toggle within a third of a second is the same press.
+        // The keyboard hook's presses when it is in (it sees every press, with
+        // the menu open or not); ReShade's own state otherwise.
+        const int f6Hook = vice::TakePresses(VK_F6), f4Hook = vice::TakePresses(VK_F4);
+        const bool f6 = f6Hook >= 0 ? f6Hook > 0 : runtime->is_key_pressed(VK_F6);
+        const bool f4 = f4Hook >= 0 ? f4Hook > 0 : runtime->is_key_pressed(VK_F4);
         static ULONGLONG f6At = 0, f4At = 0;
         const ULONGLONG nowMs = GetTickCount64();
-        if (f6 && nowMs - f6At > 330)
+        if (f6 && nowMs - f6At > 200)
         {
             f6At = nowMs;
             g_shown = !g_shown;
         }
-        if (f4 && nowMs - f4At > 330 && (f4At = nowMs, true))
+        if (f4 && nowMs - f4At > 200 && (f4At = nowMs, true))
         {
             if (runtime->is_key_down(VK_SHIFT))
                 vice::SaveBufferNow();

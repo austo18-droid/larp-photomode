@@ -572,10 +572,78 @@ namespace
     std::atomic<bool> g_keysFromReShade{false};
     std::atomic<bool> g_keys[256];
 
+    // The keyboard as Windows delivers it (a low-level hook): ReShade and the
+    // open editor hide keys from the game, and so from GetAsyncKeyState and
+    // ReShade's own state; this sees them while the game has the focus.
+    std::atomic<bool> g_llDown[256];
+    std::atomic<int> g_llPresses[256];
+    std::atomic<bool> g_llOn{false};
+
+    bool GameFocused()
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        return pid == GetCurrentProcessId();
+    }
+
+    LRESULT CALLBACK KeyboardHook(int code, WPARAM wParam, LPARAM lParam)
+    {
+        if (code == HC_ACTION)
+        {
+            const auto* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+            const bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+            const bool up = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
+            if (k->vkCode < 256 && (down || up))
+            {
+                int vk = static_cast<int>(k->vkCode);
+                // Left/right Shift and Ctrl count as Shift and Ctrl too.
+                const int alias = (vk == VK_LSHIFT || vk == VK_RSHIFT) ? VK_SHIFT : (vk == VK_LCONTROL || vk == VK_RCONTROL) ? VK_CONTROL : 0;
+                if (down && GameFocused())
+                {
+                    if (!g_llDown[vk].exchange(true))
+                        g_llPresses[vk].fetch_add(1);
+                    if (alias)
+                        g_llDown[alias] = true;
+                }
+                else if (up)
+                {
+                    g_llDown[vk] = false;
+                    if (alias)
+                        g_llDown[alias] = false;
+                }
+            }
+        }
+        return CallNextHookEx(nullptr, code, wParam, lParam);
+    }
+
+    void StartKeyboardHook()
+    {
+        std::thread([] {
+            HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook, GetModuleHandleW(nullptr), 0);
+            if (!hook)
+            {
+                vice::log::Line("keys: the keyboard hook could not be placed");
+                return;
+            }
+            g_llOn = true;
+            vice::log::Line("keys: keyboard hook in");
+            MSG msg;
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+            {
+            }
+            UnhookWindowsHookEx(hook);
+            g_llOn = false;
+        }).detach();
+    }
+
     bool Down(int vk)
     {
+        if (vk < 0 || vk >= 256)
+            return false;
+        if (g_llOn.load(std::memory_order_relaxed) && g_llDown[vk].load(std::memory_order_relaxed))
+            return GameFocused();
         if (g_keysFromReShade.load(std::memory_order_relaxed))
-            return vk >= 0 && vk < 256 && g_keys[vk].load(std::memory_order_relaxed);
+            return g_keys[vk].load(std::memory_order_relaxed);
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
 
@@ -1309,7 +1377,7 @@ namespace
             for (Edge& e : edges)
             {
                 const bool down = Down(e.vk);
-                const bool pressed = down && !e.was;
+                const bool pressed = g_llOn.load() ? g_llPresses[e.vk].exchange(0) > 0 : down && !e.was;
                 e.was = down;
                 if (!pressed || !g_playing || g_editorOpen)
                     continue;
@@ -1410,6 +1478,7 @@ namespace
     {
         if (!vice::game::Install())
             return;
+        StartKeyboardHook();
         vice::game::SetCameraCallback([](float (&rows)[4][4], float& fov) {
             std::lock_guard<std::mutex> lock(g_camLock);
             if (!g_cameraOverride)
@@ -1473,6 +1542,13 @@ namespace vice
         p.physicsOffset = vice::game::PhysicsMatrixOffset();
         p.posed = static_cast<std::uint32_t>(g_restore.size());
         return p;
+    }
+
+    int TakePresses(int vk)
+    {
+        if (vk < 0 || vk >= 256 || !g_llOn.load())
+            return -1;
+        return g_llPresses[vk].exchange(0);
     }
 
     void SetKeyDown(int vk, bool down)
