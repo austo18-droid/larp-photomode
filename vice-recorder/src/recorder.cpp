@@ -818,6 +818,121 @@ namespace
             Toast(clip ? "The recording could not be saved" : "The recording was too short to save", false);
     }
 
+    // --- The editor's environment rows (time of day, weather, blend, clouds) --
+
+    std::uint32_t Joaat(const char* s)
+    {
+        std::uint32_t h = 0;
+        for (; *s; ++s)
+        {
+            const char ch = (*s >= 'A' && *s <= 'Z') ? static_cast<char>(*s - 'A' + 'a') : *s;
+            h += static_cast<unsigned char>(ch);
+            h += h << 10;
+            h ^= h >> 6;
+        }
+        h += h << 3;
+        h ^= h >> 11;
+        h += h << 15;
+        return h;
+    }
+
+    // The weathers the editor steps through, by name, as the game's type indices.
+    std::vector<std::uint32_t> NamedWeathers()
+    {
+        // The editor's order (env_override.h kWeathers); the ones this game has.
+        static const char* const names[] = {"sunny", "highpressure", "clouds", "overcast", "overcastdark", "drizzle", "rain",
+            "shower", "thunder", "thunderstorm", "hurricane", "fog", "misty", "sandstorm"};
+        const std::vector<std::uint32_t> types = vice::game::WeatherTypes();
+        std::vector<std::uint32_t> out;
+        for (const char* n : names)
+            for (std::size_t i = 0; i < types.size(); ++i)
+                if (types[i] == Joaat(n))
+                {
+                    out.push_back(static_cast<std::uint32_t>(i));
+                    break;
+                }
+        return out;
+    }
+
+    std::uint32_t g_envBlendS = 0;
+    bool g_envCloudsLive = false;
+
+    vice::game::Clock RecordedClockAt(double ms)
+    {
+        if (!g_clip || g_clip->frames.empty())
+            return {};
+        const auto& frames = g_clip->frames;
+        auto it = std::upper_bound(frames.begin(), frames.end(), static_cast<std::uint32_t>(ms),
+            [](std::uint32_t v, const Frame& f) { return v < f.timeMs; });
+        return frames[it == frames.begin() ? 0 : static_cast<std::size_t>(it - frames.begin()) - 1].clock;
+    }
+
+    void StepEnvironment(std::uint32_t field, int direction)
+    {
+        using F = ed::EnvironmentField;
+        switch (static_cast<F>(field))
+        {
+        case F::Clock:
+        {
+            if (!g_env.overrideClock)
+            {
+                const vice::game::Clock c = RecordedClockAt(g_playheadMs);
+                g_env.hours = static_cast<float>(c.hour);
+                g_env.overrideClock = true;
+            }
+            float h = std::floor(g_env.hours) + static_cast<float>(direction);
+            if (h < 0.0f)
+                h += 24.0f;
+            if (h >= 24.0f)
+                h -= 24.0f;
+            g_env.hours = h;
+            break;
+        }
+        case F::Weather:
+        {
+            const std::vector<std::uint32_t> list = NamedWeathers();
+            if (list.empty())
+                break;
+            // Recorded, then each named weather in turn (and back to Recorded).
+            int at = -1;
+            if (g_env.overrideWeather)
+                for (std::size_t i = 0; i < list.size(); ++i)
+                    if (list[i] == g_env.weather)
+                        at = static_cast<int>(i);
+            at += direction;
+            const int n = static_cast<int>(list.size());
+            if (at < -1)
+                at = n - 1;
+            if (at >= n)
+                at = -1;
+            g_env.overrideWeather = at >= 0;
+            if (at >= 0)
+                g_env.weather = list[static_cast<std::size_t>(at)];
+            break;
+        }
+        case F::Blend:
+        {
+            static const std::uint32_t steps[] = {0, 5, 10, 30, 60};
+            int i = 0;
+            for (int k = 0; k < 5; ++k)
+                if (steps[k] == g_envBlendS)
+                    i = k;
+            i = std::clamp(i + direction, 0, 4);
+            g_envBlendS = steps[i];
+            break;
+        }
+        case F::Clouds:
+            g_envCloudsLive = !g_envCloudsLive;
+            break;
+        case F::ResetAll:
+            g_env.overrideClock = false;
+            g_env.overrideWeather = false;
+            g_envBlendS = 0;
+            g_envCloudsLive = false;
+            break;
+        }
+    }
+
     void Process(ed::Command& c, ULONGLONG now)
     {
         using T = ed::CommandType;
@@ -1003,6 +1118,10 @@ namespace
                 g_editingMarker = 0;
                 g_freeCam = false;
             }
+            break;
+        case T::SetEnvironment:
+            if (g_playing)
+                StepEnvironment(c.keyframeId, c.direction);
             break;
         case T::StartExport:
             g_status = "Video export is not in Vice Editor yet: record the screen while the clip plays";
@@ -1393,6 +1512,24 @@ namespace
         s.clipLoadSequence = g_clipLoadSequence;
         s.projectActiveClip = ~0u;
         s.envClockMinutes = -1;
+        if (g_playing && g_clip)
+        {
+            s.envFlags = ed::EnvironmentRecorded | ed::EnvironmentEditable;
+            if (g_env.overrideClock)
+                s.envClockMinutes = static_cast<std::int32_t>(g_env.hours * 60.0f);
+            if (g_env.overrideWeather)
+            {
+                const std::vector<std::uint32_t> types = vice::game::WeatherTypes();
+                s.envWeather = g_env.weather < types.size() ? types[g_env.weather] : 0;
+            }
+            s.envBlendS = g_envBlendS;
+            s.envCloudsLive = g_envCloudsLive ? 1 : 0;
+            if (!g_clip->frames.empty())
+            {
+                const vice::game::Clock c = g_clip->frames.front().clock;
+                s.envRecordedStartS = static_cast<std::uint32_t>(c.hour * 3600 + c.minute * 60 + c.second);
+            }
+        }
         s.shakeAtPlayhead = cam::mshake::HeldAt(g_track, s.playheadMs);
         s.splineDefaults = ed::DefaultSplineTuning();
         s.splineWeightActive = g_playing && !g_paused ? 1 : 0;

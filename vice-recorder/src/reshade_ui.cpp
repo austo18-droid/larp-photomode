@@ -107,11 +107,8 @@ namespace
         const bool f4 = f4Hook >= 0 ? f4Hook > 0 : runtime->is_key_pressed(VK_F4);
         static ULONGLONG f6At = 0, f4At = 0;
         const ULONGLONG nowMs = GetTickCount64();
-        if (f6 && nowMs - f6At > 200)
-        {
-            f6At = nowMs;
-            g_shown = !g_shown;
-        }
+        (void)f6;
+        (void)f6At;
         if (f4 && nowMs - f4At > 200 && (f4At = nowMs, true))
         {
             if (runtime->is_key_down(VK_SHIFT))
@@ -440,10 +437,9 @@ namespace
 
     void OnOverlay(effect_runtime* runtime)
     {
+        // The editor (Redemption's UI) is the interface: its own screens, notices
+        // and recording indicator. Only the record keys are read here.
         ReadKeys(runtime);
-        TakeMouse(runtime);
-        DrawIndicator();
-        DrawPanel(runtime);
     }
 }
 
