@@ -229,6 +229,7 @@ namespace render_export
         std::uint64_t m_samplesTaken = 0;
         std::uint64_t m_framesQueued = 0;
         std::uint32_t m_width = 0;
+        std::uint32_t m_cropX = 0, m_cropY = 0, m_backWidth = 0, m_backHeight = 0; // Vice: the crop
         std::uint32_t m_height = 0;
         LARGE_INTEGER m_startQpc{};
         double m_ringWaitUs = 0.0;

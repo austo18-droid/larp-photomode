@@ -38,6 +38,11 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <sstream>
+
+#include "export_probe.h"
+#include "export_channel.h"
+#include "export_timer.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -818,6 +823,58 @@ namespace
             Toast(clip ? "The recording could not be saved" : "The recording was too short to save", false);
     }
 
+    // --- Redemption's export (the editor's Export Video screen) -----------------
+    // The export clock (export_probe.cpp, Redemption's) runs one tick per
+    // presented frame: it sets the playhead, this poses the world and the
+    // camera there (with the depth of field's lens point for the sample), the
+    // editor's add-on captures, blends the samples and encodes.
+
+    void LogProbe(std::ostringstream& out)
+    {
+        const std::string text = out.str();
+        std::size_t at = 0;
+        while (at < text.size())
+        {
+            std::size_t end = text.find('\n', at);
+            if (end == std::string::npos)
+                end = text.size();
+            if (end > at)
+                vice::log::Line(text.substr(at, end - at));
+            at = end + 1;
+        }
+        out.str("");
+        out.clear();
+    }
+
+    struct ExportRun
+    {
+        bool active = false;
+        std::uint64_t clockLast = 0;
+        std::uint32_t samples = 1;
+        std::uint32_t lensIndex = 0;
+        bool holdTime = false;
+    };
+    ExportRun g_run;
+
+    // The export's samples per frame, from the channel the editor wrote.
+    std::uint32_t ChannelSamples()
+    {
+        namespace ec = replay::exportchannel;
+        wchar_t name[64];
+        ec::Name(name, GetCurrentProcessId());
+        HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+        if (!mapping)
+            return 1;
+        std::uint32_t samples = 1;
+        if (const auto* channel = static_cast<const ec::Channel*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(ec::Channel))))
+        {
+            samples = channel->settings.samples ? channel->settings.samples : 1;
+            UnmapViewOfFile(channel);
+        }
+        CloseHandle(mapping);
+        return samples;
+    }
+
     // --- The editor's environment rows (time of day, weather, blend, clouds) --
 
     std::uint32_t Joaat(const char* s)
@@ -1124,8 +1181,22 @@ namespace
                 StepEnvironment(c.keyframeId, c.direction);
             break;
         case T::StartExport:
-            g_status = "Video export is not in Vice Editor yet: record the screen while the clip plays";
+        {
+            std::ostringstream out;
+            if (!g_playing || !g_clip)
+                g_status = "Open a clip to export it";
+            else
+                replay::exportprobe::Request(c.keyframeId, out, nullptr, 0);
+            LogProbe(out);
             break;
+        }
+        case T::CancelExport:
+        {
+            std::ostringstream out;
+            replay::exportprobe::Cancel("editor", out);
+            LogProbe(out);
+            break;
+        }
         default:
             break; // projects, compression, environment, overlays: not yet
         }
@@ -1468,6 +1539,8 @@ namespace
             flags |= ed::SnapshotBufferRunning;
         if (g_playing)
             flags |= ed::SnapshotPlaying | (g_paused ? ed::SnapshotPaused : 0u) | ed::SnapshotClipFromDisk | ed::SnapshotFreezeOnPause;
+        if (replay::exportprobe::ShowsExporting())
+            flags |= ed::SnapshotExporting;
         if (g_freeCam)
             flags |= ed::SnapshotFreeCamEnabled;
         if (g_trackEnabled)
@@ -1622,6 +1695,10 @@ namespace
             g_cameraOverride = true;
             g_export.applied = g_export.generation;
         }
+        else if (g_playing && g_clip && replay::exportprobe::Active())
+        {
+            // The export clock drives the playhead and the camera (ExportTick, per present).
+        }
         else if (g_playing && g_clip)
         {
             const double limit = static_cast<double>(g_clip->DurationMs());
@@ -1671,6 +1748,13 @@ namespace
         if (!vice::game::Install())
             return;
         StartKeyboardHook();
+        {
+            // Redemption's export clock and its channel ([Export] Enabled=1 by default).
+            const std::wstring folder = vice::log::ModuleFolder();
+            const std::string ini = std::string(folder.begin(), folder.end()) + "ViceEditor.ini";
+            replay::exportprobe::Configure(ini);
+            vice::log::Line(std::string("export: ") + (replay::exportprobe::Enabled() ? "the clock and channel are in" : "off"));
+        }
         vice::game::SetCameraCallback([](float (&rows)[4][4], float& fov) {
             std::lock_guard<std::mutex> lock(g_camLock);
             if (!g_cameraOverride)
@@ -1829,6 +1913,86 @@ namespace vice
         g_env.hours = env.hours;
         g_env.overrideWeather = env.overrideWeather;
         g_env.weather = env.weather;
+    }
+
+    void ExportTick()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        std::ostringstream out;
+        replay::exportprobe::TickInput input;
+        input.playheadMs = static_cast<std::uint64_t>(g_playheadMs);
+        input.durationMs = g_playing && g_clip ? g_clip->DurationMs() : 0;
+        input.settling = false;
+        input.frameTime = replay::exporttimer::Snapshot().lastGameStep;
+        input.worldScale = 1.0f;
+        const replay::exportprobe::TickPlan plan = replay::exportprobe::BeginTick(input, out);
+        const bool active = replay::exportprobe::Active() && g_playing && g_clip;
+        if (!active)
+        {
+            if (g_run.active)
+                vice::log::Line("export: the clock let go");
+            g_run = {};
+            LogProbe(out);
+            return;
+        }
+        const std::uint64_t wall = GetTickCount64();
+        const std::uint64_t clock = replay::exportprobe::TransportNowMs(wall);
+        if (!g_run.active)
+        {
+            g_run.active = true;
+            g_run.clockLast = clock;
+            g_run.samples = ChannelSamples();
+            g_run.lensIndex = 0;
+            vice::log::Line("export: the clock runs, " + std::to_string(g_run.samples) + " samples a frame");
+        }
+        if (plan.seekToStart)
+        {
+            g_playheadMs = static_cast<double>(std::min<std::uint64_t>(plan.startMs, g_clip->DurationMs()));
+            g_paused = true;
+        }
+        if (plan.resume)
+            g_paused = false;
+        if (plan.pause)
+            g_paused = true;
+        const double step = static_cast<double>(clock >= g_run.clockLast ? clock - g_run.clockLast : 0);
+        g_run.clockLast = clock;
+        if (!g_paused && !plan.holdTime)
+            g_playheadMs = std::min(g_playheadMs + step, static_cast<double>(g_clip->DurationMs()));
+        ApplyWorld();
+        ApplyEnvironment();
+        const ed::CameraState view = CameraAt(g_playheadMs);
+        // The depth of field: a lens point per sample, the focus on the car.
+        ExportJob& j = g_export;
+        j.s = g_exportSettings;
+        j.lensX = j.lensY = 0.0f;
+        if (j.s.depthOfField && g_run.samples > 1)
+        {
+            float focus = j.s.focusMeters;
+            if (j.s.focusOnCar)
+            {
+                const float car = CarFocusAt(g_playheadMs, view);
+                if (car > 0.0f)
+                    focus = car;
+            }
+            j.focus = focus;
+            const float fovRad = std::clamp(view.fov, 1.0f, 150.0f) * 3.14159265f / 180.0f;
+            const float focalMm = 12.0f / std::tan(fovRad * 0.5f);
+            const float radius = focalMm / (2.0f * std::max(0.5f, j.s.fStop)) / 1000.0f * j.s.blurScale;
+            float x, y;
+            LensPoint(g_run.lensIndex++, j.s.bokeh, x, y);
+            j.lensX = x * radius;
+            j.lensY = y * radius;
+        }
+        const float focusAt[3] = {view.position.x, view.position.y, view.position.z};
+        vice::game::SetFocus(true, focusAt);
+        {
+            std::lock_guard<std::mutex> cl(g_camLock);
+            StateToRows(view, g_cameraRows, g_cameraFov);
+            ApplyLens(g_cameraRows);
+            g_cameraOverride = true;
+        }
+        replay::exportprobe::EndTick(static_cast<std::uint64_t>(g_playheadMs), 1.0f, out);
+        LogProbe(out);
     }
 
     ExportSettings& Settings() { return g_exportSettings; }

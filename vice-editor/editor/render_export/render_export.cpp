@@ -681,6 +681,31 @@ namespace render_export
         m_settings = m_channel->settings;
         m_width = desc.texture.width;
         m_height = desc.texture.height;
+        // Vice: a negative letterbox aspect is a crop to that aspect, the
+        // centre of the screen at its full height (or full width for a wider one).
+        m_cropX = m_cropY = 0;
+        m_backWidth = m_width;
+        m_backHeight = m_height;
+        if (m_settings.letterboxAspect < 0.0f)
+        {
+            const double aspect = -static_cast<double>(m_settings.letterboxAspect);
+            std::uint32_t w = static_cast<std::uint32_t>(static_cast<double>(m_height) * aspect);
+            std::uint32_t h = m_height;
+            if (w > m_width)
+            {
+                w = m_width;
+                h = static_cast<std::uint32_t>(static_cast<double>(m_width) / aspect);
+            }
+            w &= ~3u;
+            h &= ~1u;
+            m_cropX = ((m_width - w) / 2) & ~1u;
+            m_cropY = ((m_height - h) / 2) & ~1u;
+            m_width = w;
+            m_height = h;
+            m_settings.letterboxAspect = 0.0f;
+            Log("RENDER_EXPORT,phase=crop,width=" + std::to_string(w) + ",height=" + std::to_string(h) + ",x=" + std::to_string(m_cropX) +
+                ",y=" + std::to_string(m_cropY));
+        }
         // The effect runtime has no colour space getter in this ReShade
         // (6.6.2): a 16 bit float back buffer is scRGB (linear), a 10 bit one
         // is HDR10 only when [Export] Hdr10=1 says so (SDR 10 bit otherwise).
@@ -822,6 +847,10 @@ namespace render_export
         GpuConfig config;
         config.width = m_width;
         config.height = m_height;
+        config.srcX = m_cropX;
+        config.srcY = m_cropY;
+        config.backWidth = m_backWidth;
+        config.backHeight = m_backHeight;
         config.backFormat = desc.texture.format;
         config.layout = m_job.layout;
         config.accumulate = m_settings.samples > 1;

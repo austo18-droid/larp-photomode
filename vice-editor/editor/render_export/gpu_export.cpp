@@ -496,7 +496,9 @@ namespace render_export
         command_list* cmd = runtime->get_command_queue()->get_immediate_command_list();
         const resource back = runtime->get_current_back_buffer();
         const resource_desc desc = dev->get_resource_desc(back);
-        if (desc.texture.width != m_config.width || desc.texture.height != m_config.height)
+        const std::uint32_t backWidth = m_config.backWidth ? m_config.backWidth : m_config.width;
+        const std::uint32_t backHeight = m_config.backHeight ? m_config.backHeight : m_config.height;
+        if (desc.texture.width != backWidth || desc.texture.height != backHeight)
         {
             error = "size_changed";
             return false;
@@ -529,7 +531,14 @@ namespace render_export
             cmd->end_query(m_queries, query_type::timestamp, q + 0);
         cmd->barrier(back, resource_usage::present, resource_usage::copy_source);
         cmd->barrier(m_scratch, resource_usage::shader_resource, resource_usage::copy_dest);
-        cmd->copy_resource(back, m_scratch);
+        if (backWidth != m_config.width || backHeight != m_config.height)
+        {
+            // Vice: the crop of the back buffer.
+            const subresource_box box{m_config.srcX, m_config.srcY, 0, m_config.srcX + m_config.width, m_config.srcY + m_config.height, 1};
+            cmd->copy_texture_region(back, 0, &box, m_scratch, 0, nullptr);
+        }
+        else
+            cmd->copy_resource(back, m_scratch);
         cmd->barrier(m_scratch, resource_usage::copy_dest, resource_usage::shader_resource);
         cmd->barrier(back, resource_usage::copy_source, resource_usage::present);
         if (q != ~0u)

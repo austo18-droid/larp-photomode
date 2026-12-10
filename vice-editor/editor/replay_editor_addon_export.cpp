@@ -21,7 +21,11 @@ namespace exportui
         const char* const kRateLabels[] = {"24", "25", "30", "50", "60", "120", "29.97", "59.94"};
         const std::uint32_t kSamples[] = {1, 8, 16, 32};
         const float kShutters[] = {90.0f, 180.0f, 270.0f, 360.0f};
-        const Choice kLetterbox[] = {{TR_NOOP("common.off_cap", "Off"), 0.0f}, {"", "2.39:1", 2.39f}, {"", "2.00:1", 2.0f}, {"", "1.85:1", 1.85f}};
+        // Vice: the frame row. Positive: letterbox bars to that aspect; negative:
+        // the picture cropped to that aspect (the centre of the screen at its
+        // full height: 9:16 for phones, 4:5 and 1:1 for feeds).
+        const Choice kLetterbox[] = {{TR_NOOP("common.off_cap", "Off"), 0.0f}, {"", "9:16 vertical", -9.0f / 16.0f}, {"", "4:5", -0.8f},
+            {"", "1:1", -1.0f}, {"", "2.39:1", 2.39f}, {"", "2.00:1", 2.0f}, {"", "1.85:1", 1.85f}};
         const Choice kGrain[] = {{TR_NOOP("common.off_cap", "Off"), 0.0f}, {TR_NOOP("export.grain.light", "Light"), 1.5f},
             {TR_NOOP("export.grain.medium", "Medium"), 3.0f}, {TR_NOOP("export.grain.heavy", "Heavy"), 5.0f}};
 
@@ -32,7 +36,7 @@ namespace exportui
         Screen g_back = Screen::Edit; // where Esc goes (the project screen opens it on the whole project)
         int g_samples = 0;
         int g_shutter = 1;
-        int g_letterbox = 0;
+        int g_letterbox = 1; // Vice: 9:16 vertical by default
         int g_grain = 0;
         bool g_lut = false;
         bool g_audio = true;
@@ -511,7 +515,7 @@ namespace exportui
         else
             rows[3] = TR("export.blur.off", "Motion blur: Off");
         rows[4] = TRF("export.shutter", "Shutter angle: {angle} deg", {{"angle", replay::i18n::Printf("%.0f", kShutters[g_shutter])}});
-        rows[5] = TRF("export.letterbox", "Letterbox: {value}", {{"value", TR(kLetterbox[g_letterbox].key, kLetterbox[g_letterbox].label)}});
+        rows[5] = TRF("export.frame", "Frame: {value}", {{"value", TR(kLetterbox[g_letterbox].key, kLetterbox[g_letterbox].label)}});
         rows[6] = TRF("export.grain", "Film grain: {value}", {{"value", TR(kGrain[g_grain].key, kGrain[g_grain].label)}});
         rows[7] = TRF("export.lut", "LUT: {value}", {{"value", g_lut && !g_lutPath.empty() ? TR("common.on_cap", "On")
                     : g_lutPath.empty() ? TR("export.lut.none", "None ([Export] Lut)") : TR("common.off_cap", "Off")}});

@@ -61,6 +61,12 @@ namespace render_export
     {
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+        // Vice: the crop (the back buffer's size and where the picture starts
+        // in it); 0 sizes: the picture is the whole back buffer.
+        std::uint32_t srcX = 0;
+        std::uint32_t srcY = 0;
+        std::uint32_t backWidth = 0;
+        std::uint32_t backHeight = 0;
         reshade::api::format backFormat = reshade::api::format::unknown;
         OutputLayout layout = OutputLayout::Nv12;
         bool accumulate = false; // motion blur (samples > 1)

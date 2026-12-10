@@ -87,7 +87,9 @@ namespace vice
     Environment GetEnvironment();
     void SetEnvironment(const Environment& env);
 
-    ExportSettings& Settings(); // the panel's, kept by the recorder
+    ExportSettings& Settings();
+    // Redemption's export clock: one tick per presented frame (reshade_ui.cpp).
+    void ExportTick();
     void StartExport();
     void CancelExport();
     ExportStatus GetExportStatus();

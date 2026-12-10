@@ -58,6 +58,9 @@
     <ClCompile Include="src\encoder.cpp" />
     <ClCompile Include="src\reshade_ui.cpp" />
     <ClCompile Include="src\probe.cpp" />
+    <ClCompile Include="src\export_timer_vice.cpp" />
+    <ClCompile Include="..\vice-editor\src\export_probe.cpp" />
+    <ClCompile Include="..\vice-editor\src\export_audio_mute.cpp" />
     <ClCompile Include="..\vice-editor\src\camera_effects.cpp" />
     <ClCompile Include="..\vice-editor\src\camera_marker_shake.cpp" />
     <ClCompile Include="..\vice-editor\src\camera_shake.cpp" />

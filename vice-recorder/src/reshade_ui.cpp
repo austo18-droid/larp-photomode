@@ -440,6 +440,7 @@ namespace
         // The editor (Redemption's UI) is the interface: its own screens, notices
         // and recording indicator. Only the record keys are read here.
         ReadKeys(runtime);
+        vice::ExportTick();
     }
 }
 
