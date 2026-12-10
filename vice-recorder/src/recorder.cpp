@@ -39,6 +39,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vice::ui
@@ -117,6 +118,30 @@ namespace
     bool g_freeCam = false;
     ed::CameraState g_freeCamState{};
     std::unordered_map<std::uint64_t, Matrix> g_restore; // entity matrices as they were when playback began
+    std::unordered_map<std::uint64_t, std::uint64_t> g_restoreModel; // and their models
+    // The entities alive in the pools now (the world runs during playback:
+    // the game removes and reuses entities, so each write checks first).
+    std::unordered_set<std::uint64_t> g_alive;
+    ULONGLONG g_aliveAt = 0;
+
+    void RefreshAlive(bool force = false)
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (!force && now - g_aliveAt < 150)
+            return;
+        g_aliveAt = now;
+        g_alive.clear();
+        for (auto kind : {vice::game::Kind::Ped, vice::game::Kind::Vehicle, vice::game::Kind::Object})
+            vice::game::ForEachEntity(kind, [](std::uintptr_t e) { g_alive.insert(e); });
+    }
+
+    bool StillThere(std::uint64_t entity)
+    {
+        if (!g_alive.count(entity))
+            return false;
+        const auto it = g_restoreModel.find(entity);
+        return it != g_restoreModel.end() && vice::game::ModelHash(static_cast<std::uintptr_t>(entity)) == it->second;
+    }
     std::uint32_t g_editingMarker = 0;
     std::string g_status = "Vice Editor ready: F4 records, Shift+F4 saves the last minute";
     std::uint32_t g_clipLoadSequence = 0;
@@ -461,9 +486,12 @@ namespace
 
     void RestoreWorld()
     {
+        RefreshAlive(true);
         for (const auto& [entity, matrix] : g_restore)
-            vice::game::WriteMatrix(static_cast<std::uintptr_t>(entity), matrix);
+            if (StillThere(entity))
+                vice::game::WriteMatrix(static_cast<std::uintptr_t>(entity), matrix);
         g_restore.clear();
+        g_restoreModel.clear();
     }
 
     void StopPlayback(const char* why)
@@ -489,13 +517,18 @@ namespace
         BuildGameCamera();
         // Every entity of the clip that is alive now, as it is now: given back on exit.
         g_restore.clear();
+        g_restoreModel.clear();
+        RefreshAlive(true);
         for (const Sample& s : g_clip->samples)
-            if (!g_restore.count(s.entity))
+            if (!g_restore.count(s.entity) && g_alive.count(s.entity))
             {
                 Matrix now{};
                 if (vice::game::ModelHash(static_cast<std::uintptr_t>(s.entity)) == s.model &&
                     vice::game::ReadMatrix(static_cast<std::uintptr_t>(s.entity), now))
+                {
                     g_restore[s.entity] = now;
+                    g_restoreModel[s.entity] = s.model;
+                }
             }
         if (g_track.Keyframes().size() < 2)
         {
@@ -519,6 +552,7 @@ namespace
     // The world at the playhead: entity matrices, clock and weather.
     void ApplyWorld()
     {
+        RefreshAlive();
         const auto& frames = g_clip->frames;
         const std::uint32_t t = static_cast<std::uint32_t>(g_playheadMs);
         auto it = std::upper_bound(frames.begin(), frames.end(), t, [](std::uint32_t v, const Frame& f) { return v < f.timeMs; });
@@ -534,7 +568,7 @@ namespace
         for (std::uint32_t i = 0; i < a.count; ++i)
         {
             const Sample& s = g_clip->samples[a.first + i];
-            if (!g_restore.count(s.entity))
+            if (!g_restore.count(s.entity) || !StillThere(s.entity))
                 continue; // not alive (or another model) now
             const auto other = later.find(s.entity);
             const Matrix m = other != later.end() ? Blend(s.matrix, other->second->matrix, u) : s.matrix;
