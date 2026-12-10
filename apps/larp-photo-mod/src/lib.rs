@@ -27,7 +27,8 @@ mod text;
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{BOOL, HINSTANCE};
+use windows::Win32::Foundation::HINSTANCE;
+use windows::core::BOOL;
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 
