@@ -13,6 +13,27 @@ permissions:
   contents: write
 
 jobs:
+  recorder:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build the GTA VI recorder
+        shell: cmd
+        working-directory: vice-recorder
+        run: msbuild ViceRecorder.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m /v:m
+      - name: Publish to the vice-recorder-builds branch
+        shell: bash
+        run: |
+          mkdir pub && cp vice-recorder/bin/Release/ViceRecorder.dll pub/
+          cd pub
+          git init -q -b vice-recorder-builds
+          git config user.name "vice-build"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          git commit -q -m "ViceRecorder.dll from ${GITHUB_SHA}"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" vice-recorder-builds
+
   build:
     runs-on: windows-latest
     timeout-minutes: 300
@@ -23,7 +44,7 @@ jobs:
 
       - name: FFmpeg cache
         id: ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: vice-editor/external/ffmpeg/installed
           key: ffmpeg-${{ hashFiles('vice-editor/external/ffmpeg/vcpkg.json', 'vice-editor/external/ffmpeg/triplets/*') }}
@@ -38,6 +59,14 @@ jobs:
           call vice-editor\tools\ffmpeg\install_ffmpeg.bat "%VCPKG_INSTALLATION_ROOT%" D:\re-vcpkg
           if errorlevel 1 exit /b 1
 
+      # Saved at once, so a failure further on does not lose the hour it took.
+      - name: Keep FFmpeg in the cache
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: vice-editor/external/ffmpeg/installed
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
       - uses: microsoft/setup-msbuild@v2
 
       - name: Build the editor core, its ReShade add-on and the overlay host
@@ -47,12 +76,6 @@ jobs:
           msbuild ReplayEditor.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m /v:m || exit /b 1
           msbuild ReplayEditorLoader.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m /v:m || exit /b 1
           msbuild RedemptionEditorHost.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m /v:m || exit /b 1
-
-      - name: Build the GTA VI recorder
-        if: hashFiles('vice-recorder/ViceRecorder.vcxproj') != ''
-        shell: cmd
-        working-directory: vice-recorder
-        run: msbuild ViceRecorder.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m /v:m
 
       - name: Lay out the package
         shell: bash
@@ -65,7 +88,6 @@ jobs:
           cp vice-editor/bin/Release/RedemptionEditorCore.dll "$out/bin/"
           cp vice-editor/bin/Release/RedemptionEditor.addon64 "$out/bin/"
           cp vice-editor/bin/Release/RedemptionEditorHost.dll "$out/bin/" 2>/dev/null || true
-          if [ -f vice-recorder/bin/Release/ViceRecorder.dll ]; then cp vice-recorder/bin/Release/ViceRecorder.dll "$out/mods/"; fi
           find "$out" -type f | head -100
 
       - uses: actions/upload-artifact@v4

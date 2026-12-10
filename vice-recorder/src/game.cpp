@@ -1,0 +1,426 @@
+#include "game.h"
+#include "log.h"
+
+#include <Windows.h>
+
+#include <atomic>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+
+extern "C" std::uintptr_t g_viceCameraOriginal = 0;
+extern "C" void ViceCameraHook();
+
+namespace vice::game
+{
+    namespace
+    {
+        std::uintptr_t g_base = 0;
+        std::wstring g_source = L"built-in (1.0.2.1)";
+        std::map<std::string, std::uintptr_t> g_rva;
+
+        // This build's values, as Menyoo's rvas.json v30 has them.
+        const std::pair<const char*, std::uintptr_t> kDefaults[] = {
+            {"cam_mat_base", 0xA02CF40},  {"cam_fov_deg", 0xA02CF90},  {"ped_pool", 0xABB6918},
+            {"vehicle_pool", 0xABBE8C8},  {"object_pool", 0xABBE2E8}, {"clock_datetime", 0xAB5CDC0},
+            {"weather_struct", 0xAB45E80}, {"local_player_ped", 0xAB56E38}, {"g_is_game_paused", 0x7446278},
+            {"pool_storage", 0x00},       {"pool_elem_size", 0x08},   {"pool_max_count", 0x0C},
+            {"pool_flags", 0x28},         {"entity_model_info_off", 0x20}, {"model_info_hash64_off", 0x60},
+            {"ped_right_vec", 0x40},      {"clock_hour", 0x10},       {"clock_minute", 0x14},
+            {"clock_second", 0x18},       {"weather_prev_type", 0x310}, {"weather_next_type", 0x314},
+            {"weather_interp", 0x318},
+        };
+
+        // The camera update's callee (see apps/larp-photo-mod/src/game.rs).
+        constexpr std::uintptr_t kCalleeRva = 0x5489F0;
+        const unsigned char kCalleeEntry[11] = {0x48, 0x83, 0xEC, 0x48, 0x83, 0x3D, 0x75, 0xE5, 0x60, 0x0A, 0x00};
+        constexpr std::uintptr_t kUpdateRva = 0xA81940;
+        const unsigned char kUpdateEntry[7] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53};
+        constexpr unsigned char kOurPauseBit = 0x40;
+
+        std::uintptr_t R(const char* name)
+        {
+            const auto it = g_rva.find(name);
+            return it == g_rva.end() ? 0 : it->second;
+        }
+
+        template <typename T>
+        bool Read(std::uintptr_t at, T& out)
+        {
+            if (at < 0x10000)
+                return false;
+            __try
+            {
+                std::memcpy(&out, reinterpret_cast<const void*>(at), sizeof(T));
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return false;
+            }
+        }
+
+        template <typename T>
+        bool Write(std::uintptr_t at, const T& in)
+        {
+            if (at < 0x10000)
+                return false;
+            __try
+            {
+                std::memcpy(reinterpret_cast<void*>(at), &in, sizeof(T));
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return false;
+            }
+        }
+
+        bool ReadBytes(std::uintptr_t at, void* out, std::size_t n)
+        {
+            __try
+            {
+                std::memcpy(out, reinterpret_cast<const void*>(at), n);
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return false;
+            }
+        }
+
+        // rvas.json: every "name": "0x..." pair, whatever its section.
+        void LoadRvas()
+        {
+            for (const auto& d : kDefaults)
+                g_rva[d.first] = d.second;
+            wchar_t exe[MAX_PATH] = {};
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            std::wstring dir(exe);
+            dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
+            const std::wstring path = dir + L"menyooStuff\\rvas.json";
+            std::ifstream file(path, std::ios::binary);
+            if (!file)
+            {
+                log::Line("addresses: no rvas.json beside larp.exe; this build's built-in values");
+                return;
+            }
+            std::stringstream ss;
+            ss << file.rdbuf();
+            const std::string text = ss.str();
+            std::size_t at = 0, taken = 0;
+            std::set<std::string> fromFile;
+            while ((at = text.find("\"0x", at)) != std::string::npos)
+            {
+                // the key before it: "key" :
+                const std::size_t colon = text.rfind(':', at);
+                const std::size_t keyEnd = colon == std::string::npos ? std::string::npos : text.rfind('"', colon);
+                const std::size_t keyStart = keyEnd == std::string::npos ? std::string::npos : text.rfind('"', keyEnd - 1);
+                const std::size_t valueEnd = text.find('"', at + 1);
+                if (keyStart != std::string::npos && valueEnd != std::string::npos && colon > keyEnd)
+                {
+                    const std::string key = text.substr(keyStart + 1, keyEnd - keyStart - 1);
+                    const std::string value = text.substr(at + 1, valueEnd - at - 1);
+                    const std::uintptr_t v = static_cast<std::uintptr_t>(std::strtoull(value.c_str(), nullptr, 16));
+                    // The first of a name in the file wins (globals and offsets come before hooks).
+                    if (!key.empty() && fromFile.insert(key).second)
+                    {
+                        g_rva[key] = v;
+                        ++taken;
+                    }
+                }
+                at = valueEnd == std::string::npos ? at + 1 : valueEnd + 1;
+            }
+            g_source = path;
+            log::Line("addresses: " + std::to_string(taken) + " read from Menyoo's rvas.json");
+        }
+
+        bool Matches(std::uintptr_t at, const unsigned char* bytes, std::size_t n)
+        {
+            unsigned char here[16];
+            if (n > sizeof(here))
+                return false;
+            MEMORY_BASIC_INFORMATION m{};
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof(m)) || m.State != MEM_COMMIT)
+                return false;
+            return ReadBytes(at, here, n) && std::memcmp(here, bytes, n) == 0;
+        }
+
+        std::uintptr_t Find()
+        {
+            MEMORY_BASIC_INFORMATION m{};
+            for (std::uintptr_t at = 0x10000; at < 0x7FFFFFFF0000ull;)
+            {
+                if (!VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof(m)))
+                    break;
+                const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(m.BaseAddress);
+                if (base == reinterpret_cast<std::uintptr_t>(m.AllocationBase))
+                {
+                    // Our hook (or photo mode's) may already sit on the callee: check the update only then.
+                    unsigned char first = 0;
+                    const bool callee = Matches(base + kCalleeRva, kCalleeEntry, sizeof(kCalleeEntry)) ||
+                        (ReadBytes(base + kCalleeRva, &first, 1) && first == 0xE9);
+                    if (callee && Matches(base + kUpdateRva, kUpdateEntry, sizeof(kUpdateEntry)))
+                        return base;
+                }
+                at = base + (m.RegionSize ? m.RegionSize : 0x1000);
+            }
+            return 0;
+        }
+
+        // The callee's detour, chained: when another add-on already jumps from
+        // its entry (photo mode), ours jumps first and then to theirs.
+        std::atomic<std::uintptr_t> g_original{0};
+        CameraFn g_camera;
+        std::mutex g_cameraLock;
+
+        bool Detour(std::uintptr_t target, const unsigned char* entry, std::size_t n, std::size_t ripAt, std::uintptr_t hook,
+            std::uintptr_t& original)
+        {
+            if (target % 8 != 0)
+                return false;
+            unsigned char here[16] = {};
+            if (!ReadBytes(target, here, n))
+                return false;
+            const bool chained = here[0] == 0xE9;
+            if (!chained && std::memcmp(here, entry, n) != 0)
+                return false;
+            // Near the target, within a 32-bit jump.
+            unsigned char* page = nullptr;
+            for (std::uintptr_t at = (target & ~0xFFFFull) - 0x10000; at > target - 0x70000000ull && !page; at -= 0x10000)
+                page = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 0x1000, MEM_RESERVE | MEM_COMMIT,
+                    PAGE_EXECUTE_READWRITE));
+            if (!page)
+                return false;
+            auto absJump = [](unsigned char* at, std::uintptr_t to) {
+                at[0] = 0xFF; at[1] = 0x25; std::memset(at + 2, 0, 4);
+                std::memcpy(at + 6, &to, 8);
+            };
+            absJump(page, hook); // relay
+            unsigned char* copy = page + 16;
+            if (chained)
+            {
+                std::int32_t rel = 0;
+                std::memcpy(&rel, here + 1, 4);
+                absJump(copy, target + 5 + rel); // to the hook already there
+            }
+            else
+            {
+                std::memcpy(copy, entry, n);
+                if (ripAt)
+                {
+                    std::int32_t disp = 0;
+                    std::memcpy(&disp, copy + ripAt, 4);
+                    const std::int64_t moved = static_cast<std::int64_t>(disp) + static_cast<std::int64_t>(target) -
+                        static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(copy));
+                    if (moved < INT32_MIN || moved > INT32_MAX)
+                        return false;
+                    disp = static_cast<std::int32_t>(moved);
+                    std::memcpy(copy + ripAt, &disp, 4);
+                }
+                absJump(copy + n, target + n);
+            }
+            const std::int64_t rel = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(page)) - static_cast<std::int64_t>(target + 5);
+            if (rel < INT32_MIN || rel > INT32_MAX)
+                return false;
+            unsigned char first[8];
+            std::memcpy(first, here, 8);
+            first[0] = 0xE9;
+            const std::int32_t rel32 = static_cast<std::int32_t>(rel);
+            std::memcpy(first + 1, &rel32, 4);
+            DWORD old = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(target), 8, PAGE_EXECUTE_READWRITE, &old))
+                return false;
+            std::uint64_t word = 0;
+            std::memcpy(&word, first, 8);
+            InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target), static_cast<LONG64>(word));
+            VirtualProtect(reinterpret_cast<void*>(target), 8, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(target), 8);
+            original = reinterpret_cast<std::uintptr_t>(copy);
+            return true;
+        }
+    }
+
+        void CameraAfter()
+        {
+            const std::uintptr_t mat = g_base + R("cam_mat_base");
+            const std::uintptr_t fovAt = g_base + R("cam_fov_deg");
+            CameraFn fn;
+            {
+                std::lock_guard<std::mutex> lock(g_cameraLock);
+                fn = g_camera;
+            }
+            if (!fn)
+                return;
+            float rows[4][4];
+            float fov = 0.0f;
+            if (!Read(mat, rows) || !Read(fovAt, fov))
+                return;
+            float before[4][4];
+            std::memcpy(before, rows, sizeof(rows));
+            const float fovBefore = fov;
+            fn(rows, fov);
+            if (std::memcmp(before, rows, sizeof(rows)) != 0)
+                Write(mat, rows);
+            if (fov != fovBefore)
+                Write(fovAt, fov);
+        }
+
+    // In place of the callee: runs it, keeps its results, then ViceCameraAfter.
+    // (MSVC has no inline assembly on x64: this is in hook.asm.)
+
+    bool Install()
+    {
+        LoadRvas();
+        for (int i = 0; i < 3000 && !g_base; ++i)
+        {
+            g_base = Find();
+            if (!g_base)
+                Sleep(200);
+        }
+        if (!g_base)
+        {
+            log::Line("game: not found (not build 1.0.2.1?)");
+            return false;
+        }
+        std::uintptr_t original = 0;
+        if (!Detour(g_base + kCalleeRva, kCalleeEntry, sizeof(kCalleeEntry), 6, reinterpret_cast<std::uintptr_t>(&ViceCameraHook), original))
+        {
+            log::Line("game: found, but the camera hook could not be placed");
+            return false;
+        }
+        g_viceCameraOriginal = original;
+        char text[128];
+        std::snprintf(text, sizeof(text), "game: found at 0x%llx; camera hook placed", static_cast<unsigned long long>(g_base));
+        log::Line(text);
+        return true;
+    }
+
+    std::uintptr_t Base() { return g_base; }
+    const std::wstring& AddressSource() { return g_source; }
+
+    void SetCameraCallback(CameraFn fn)
+    {
+        std::lock_guard<std::mutex> lock(g_cameraLock);
+        g_camera = std::move(fn);
+    }
+
+    bool ReadCamera(float (&rows)[4][4], float& fov)
+    {
+        return g_base && Read(g_base + R("cam_mat_base"), rows) && Read(g_base + R("cam_fov_deg"), fov);
+    }
+
+    void ForEachEntity(Kind kind, const std::function<void(std::uintptr_t)>& fn)
+    {
+        if (!g_base)
+            return;
+        const char* name = kind == Kind::Ped ? "ped_pool" : kind == Kind::Vehicle ? "vehicle_pool" : "object_pool";
+        std::uintptr_t pool = 0;
+        if (!Read(g_base + R(name), pool) || pool < 0x10000)
+            return;
+        std::uintptr_t storage = 0, flags = 0;
+        std::uint32_t elem = 0, max = 0;
+        if (!Read(pool + R("pool_storage"), storage) || !Read(pool + R("pool_elem_size"), elem) ||
+            !Read(pool + R("pool_max_count"), max) || !Read(pool + R("pool_flags"), flags))
+            return;
+        if (storage < 0x10000 || flags < 0x10000 || elem < 0x40 || elem > 0x20000 || max == 0 || max > 20000)
+            return;
+        static thread_local std::uint8_t bytes[20000];
+        if (!ReadBytes(flags, bytes, max))
+            return;
+        for (std::uint32_t i = 0; i < max; ++i)
+            if ((bytes[i] & 0x80) == 0)
+                fn(storage + static_cast<std::uintptr_t>(i) * elem);
+    }
+
+    bool ReadMatrix(std::uintptr_t entity, Matrix& out)
+    {
+        float raw[16];
+        if (!Read(entity + R("ped_right_vec"), raw))
+            return false;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 3; ++c)
+                (&out.right)[r][c] = raw[r * 4 + c];
+        // A live entity's position is finite and inside the map.
+        for (float v : out.pos)
+            if (!(v > -100000.0f && v < 100000.0f))
+                return false;
+        return true;
+    }
+
+    bool WriteMatrix(std::uintptr_t entity, const Matrix& in)
+    {
+        float raw[16];
+        if (!Read(entity + R("ped_right_vec"), raw))
+            return false;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 3; ++c)
+                raw[r * 4 + c] = (&in.right)[r][c];
+        return Write(entity + R("ped_right_vec"), raw);
+    }
+
+    std::uint64_t ModelHash(std::uintptr_t entity)
+    {
+        std::uintptr_t info = 0;
+        std::uint64_t hash = 0;
+        if (!Read(entity + R("entity_model_info_off"), info) || info < 0x10000)
+            return 0;
+        return Read(info + R("model_info_hash64_off"), hash) ? hash : 0;
+    }
+
+    std::uintptr_t PlayerPed()
+    {
+        std::uintptr_t ped = 0;
+        return g_base && Read(g_base + R("local_player_ped"), ped) ? ped : 0;
+    }
+
+    bool ReadClock(Clock& out)
+    {
+        const std::uintptr_t c = g_base + R("clock_datetime");
+        return g_base && Read(c + R("clock_hour"), out.hour) && Read(c + R("clock_minute"), out.minute) &&
+            Read(c + R("clock_second"), out.second);
+    }
+
+    bool WriteClock(const Clock& in)
+    {
+        const std::uintptr_t c = g_base + R("clock_datetime");
+        return g_base && Write(c + R("clock_hour"), in.hour) && Write(c + R("clock_minute"), in.minute) &&
+            Write(c + R("clock_second"), in.second);
+    }
+
+    bool ReadWeather(Weather& out)
+    {
+        const std::uintptr_t w = g_base + R("weather_struct");
+        return g_base && Read(w + R("weather_prev_type"), out.prev) && Read(w + R("weather_next_type"), out.next) &&
+            Read(w + R("weather_interp"), out.interp);
+    }
+
+    bool WriteWeather(const Weather& in)
+    {
+        const std::uintptr_t w = g_base + R("weather_struct");
+        return g_base && Write(w + R("weather_prev_type"), in.prev) && Write(w + R("weather_next_type"), in.next) &&
+            Write(w + R("weather_interp"), in.interp);
+    }
+
+    void Hold(bool on)
+    {
+        static bool holding = false;
+        if (!g_base || holding == on)
+            return;
+        holding = on;
+        auto* byte = reinterpret_cast<volatile char*>(g_base + R("g_is_game_paused"));
+        if (on)
+            _InterlockedOr8(byte, static_cast<char>(kOurPauseBit));
+        else
+            _InterlockedAnd8(byte, static_cast<char>(~kOurPauseBit));
+        log::Line(on ? "game: world held" : "game: world let go");
+    }
+}
+
+extern "C" void ViceCameraAfter()
+{
+    vice::game::CameraAfter();
+}

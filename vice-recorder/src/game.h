@@ -1,0 +1,63 @@
+// Vice Recorder: the game (GTA VI 1.0.2.1 as Larp maps it).
+//
+// Addresses come from Menyoo's rvas.json (Larp\bin\menyooStuff\rvas.json),
+// read at start, with this build's values as the fallback. Every read of
+// game memory is guarded (SEH); writes touch only entity matrices, the
+// camera block, the clock, the weather and the pause byte.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+
+namespace vice::game
+{
+    // An entity's matrix as the game keeps it at +0x40: right, forward, up,
+    // position (three floats each; the fourth of each row is left alone).
+    struct Matrix
+    {
+        float right[3];
+        float forward[3];
+        float up[3];
+        float pos[3];
+    };
+
+    enum class Kind : std::uint8_t { Ped = 0, Vehicle = 1, Object = 2 };
+
+    struct Clock
+    {
+        std::int32_t hour = 0, minute = 0, second = 0;
+    };
+
+    struct Weather
+    {
+        std::uint32_t prev = 0, next = 0;
+        float interp = 0.0f;
+    };
+
+    bool Install();             // finds the game (waits for Larp to map it) and places the camera hook
+    std::uintptr_t Base();
+    const std::wstring& AddressSource();
+
+    // Called on the game's thread once a frame, after the game computed its
+    // camera and before it is copied out. The callback may change the rows.
+    using CameraFn = std::function<void(float (&rows)[4][4], float& fovDegrees)>;
+    void SetCameraCallback(CameraFn fn);
+
+    bool ReadCamera(float (&rows)[4][4], float& fov);
+
+    // Every live entity of a pool.
+    void ForEachEntity(Kind kind, const std::function<void(std::uintptr_t entity)>& fn);
+    bool ReadMatrix(std::uintptr_t entity, Matrix& out);
+    bool WriteMatrix(std::uintptr_t entity, const Matrix& in);
+    std::uint64_t ModelHash(std::uintptr_t entity);
+    std::uintptr_t PlayerPed();
+
+    bool ReadClock(Clock& out);
+    bool WriteClock(const Clock& in);
+    bool ReadWeather(Weather& out);
+    bool WriteWeather(const Weather& in);
+
+    // The world held still with a pause bit of our own (0x40; photo mode uses 0x80).
+    void Hold(bool on);
+}
