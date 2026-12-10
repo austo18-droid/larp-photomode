@@ -123,6 +123,7 @@ namespace
     std::uint64_t g_clipListSequence = 0;
     std::vector<ed::ClipInfo> g_clipList;
     std::uint64_t g_inMs = 0, g_outMs = 0;
+    bool g_holdWorld = true;
     std::string g_toast;
     bool g_toastGood = true;
     ULONGLONG g_toastAt = 0;
@@ -507,7 +508,7 @@ namespace
         g_paused = true;
         g_playheadMs = 0.0;
         ++g_clipLoadSequence;
-        vice::game::Hold(true);
+        vice::game::Hold(g_holdWorld);
         char text[160];
         std::snprintf(text, sizeof(text), "playback: %s, %u frames, %zu entity samples, %zu entities alive to pose",
             g_clip->name.empty() ? "(buffer)" : g_clip->name.c_str(), static_cast<unsigned>(g_clip->frames.size()),
@@ -1426,7 +1427,20 @@ namespace vice
             p.focusMetersNow = CarFocusAt(g_playheadMs, CameraAt(g_playheadMs));
         for (const auto& c : g_clipList)
             p.clips.emplace_back(c.name);
+        p.cameraCalls = vice::game::CameraCalls();
+        p.holding = vice::game::Holding();
+        p.holdWorld = g_holdWorld;
+        p.physicsOffset = vice::game::PhysicsMatrixOffset();
+        p.posed = static_cast<std::uint32_t>(g_restore.size());
         return p;
+    }
+
+    void SetHoldWorld(bool hold)
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        g_holdWorld = hold;
+        if (g_playing)
+            vice::game::Hold(hold);
     }
 
     void OpenClip(const std::string& name)

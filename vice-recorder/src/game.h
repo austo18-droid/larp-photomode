@@ -60,4 +60,10 @@ namespace vice::game
 
     // The world held still with a pause bit of our own (0x40; photo mode uses 0x80).
     void Hold(bool on);
+    bool Holding();
+
+    // Diagnostics: camera hook calls so far; where (if anywhere) the physics
+    // instance keeps its own matrix (-1 not looked yet, -2 not found).
+    std::uint64_t CameraCalls();
+    int PhysicsMatrixOffset();
 }

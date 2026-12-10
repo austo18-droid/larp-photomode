@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <mutex>
+#include <share.h>
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -23,7 +24,7 @@ namespace vice::log
         static FILE* file = nullptr;
         std::lock_guard<std::mutex> guard(lock);
         if (!file)
-            _wfopen_s(&file, (ModuleFolder() + L"ViceRecorder.log").c_str(), L"w");
+            file = _wfsopen((ModuleFolder() + L"ViceRecorder.log").c_str(), L"w", _SH_DENYNO); // readable while the game runs
         if (!file)
             return;
         std::fprintf(file, "[%llu] %s\n", static_cast<unsigned long long>(GetTickCount64()), text.c_str());

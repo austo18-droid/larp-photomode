@@ -4,6 +4,7 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -243,8 +244,11 @@ namespace vice::game
         }
     }
 
+        std::atomic<std::uint64_t> g_cameraCalls{0};
+
         void CameraAfter()
         {
+            g_cameraCalls.fetch_add(1, std::memory_order_relaxed);
             const std::uintptr_t mat = g_base + R("cam_mat_base");
             const std::uintptr_t fovAt = g_base + R("cam_fov_deg");
             CameraFn fn;
@@ -350,16 +354,64 @@ namespace vice::game
         return true;
     }
 
+    // Physical entities (vehicles above all) are drawn where their physics
+    // instance (entity+0x38) says: its matrix is found once, by matching the
+    // entity's own, and written too.
+    std::atomic<int> g_physOffset{-1};
+
+    int FindPhysicsOffset(std::uintptr_t inst, const float (&raw)[16])
+    {
+        float block[0x200 / 4];
+        if (!ReadBytes(inst, block, sizeof(block)))
+            return -2;
+        for (int o = 0; o + 16 <= 0x200 / 4; o += 4)
+        {
+            bool same = true;
+            for (int i = 0; i < 16 && same; ++i)
+                if ((i % 4) != 3 && std::fabs(block[o + i] - raw[i]) > 0.01f)
+                    same = false;
+            if (same)
+                return o * 4;
+        }
+        return -2;
+    }
+
     bool WriteMatrix(std::uintptr_t entity, const Matrix& in)
     {
         float raw[16];
         if (!Read(entity + R("ped_right_vec"), raw))
             return false;
+        std::uintptr_t inst = 0;
+        Read(entity + 0x38, inst);
+        if (inst > 0x10000 && g_physOffset.load() == -1)
+        {
+            const int found = FindPhysicsOffset(inst, raw);
+            if (found >= 0)
+            {
+                g_physOffset = found;
+                log::Line("game: the physics instance keeps its matrix at +0x" + std::to_string(found));
+            }
+        }
         for (int r = 0; r < 4; ++r)
             for (int c = 0; c < 3; ++c)
                 raw[r * 4 + c] = (&in.right)[r][c];
+        const int phys = g_physOffset.load();
+        if (inst > 0x10000 && phys >= 0)
+        {
+            float theirs[16];
+            if (Read(inst + phys, theirs))
+            {
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        theirs[r * 4 + c] = (&in.right)[r][c];
+                Write(inst + phys, theirs);
+            }
+        }
         return Write(entity + R("ped_right_vec"), raw);
     }
+
+    std::uint64_t CameraCalls() { return g_cameraCalls.load(); }
+    int PhysicsMatrixOffset() { return g_physOffset.load(); }
 
     std::uint64_t ModelHash(std::uintptr_t entity)
     {
@@ -404,9 +456,12 @@ namespace vice::game
             Write(w + R("weather_interp"), in.interp);
     }
 
+    static bool g_holding = false;
+    bool Holding() { return g_holding; }
+
     void Hold(bool on)
     {
-        static bool holding = false;
+        bool& holding = g_holding;
         if (!g_base || holding == on)
             return;
         holding = on;

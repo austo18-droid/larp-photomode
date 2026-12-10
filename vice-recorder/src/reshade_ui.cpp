@@ -162,6 +162,26 @@ namespace
                 vice::SetEnvironment(env);
         }
 
+        if (ImGui::CollapsingHeader("Diagnostics"))
+        {
+            static std::uint64_t lastCalls = 0;
+            static ULONGLONG lastAt = 0;
+            static float rate = 0.0f;
+            const ULONGLONG now = GetTickCount64();
+            if (now - lastAt >= 1000)
+            {
+                rate = lastAt ? (p.cameraCalls - lastCalls) * 1000.0f / static_cast<float>(now - lastAt) : 0.0f;
+                lastCalls = p.cameraCalls;
+                lastAt = now;
+            }
+            ImGui::Text("Camera hook: %.0f calls/s (%llu in all)", rate, static_cast<unsigned long long>(p.cameraCalls));
+            ImGui::Text("World held: %s   entities to pose: %u", p.holding ? "yes" : "no", p.posed);
+            ImGui::Text("Physics matrix: %s", p.physicsOffset >= 0 ? "found" : p.physicsOffset == -1 ? "not looked yet" : "not found");
+            bool hold = p.holdWorld;
+            if (ImGui::Checkbox("Hold the world in playback", &hold))
+                vice::SetHoldWorld(hold);
+        }
+
         vice::ExportSettings& s = vice::Settings();
         if (ImGui::CollapsingHeader("Lens / depth of field", ImGuiTreeNodeFlags_DefaultOpen))
         {

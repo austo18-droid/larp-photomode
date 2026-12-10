@@ -61,7 +61,15 @@ namespace vice
         std::uint32_t toastAgeMs = ~0u;
         float focusMetersNow = 0.0f; // what autofocus finds at the playhead (0: no car)
         std::vector<std::string> clips;
+        // Diagnostics
+        std::uint64_t cameraCalls = 0;
+        bool holding = false;
+        bool holdWorld = true;
+        int physicsOffset = -1;
+        std::uint32_t posed = 0;  // entities alive to put back
     };
+
+    void SetHoldWorld(bool hold);
 
     // All of these take the recorder's lock themselves.
     PanelState GetPanelState();
