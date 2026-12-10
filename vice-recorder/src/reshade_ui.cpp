@@ -14,6 +14,7 @@
 #include "log.h"
 #include "vice_api.h"
 #include "probe.h"
+#include <string>
 #include "game.h"
 
 #include <Windows.h>
@@ -32,10 +33,49 @@ namespace
 
     std::atomic<bool> g_shown{true};
 
-    // The weather types in the game's order, as far as known (an index past
-    // these shows as a number).
-    const char* const kWeather[] = {"Sunny", "Misty", "Fog", "Clouds", "Overcast", "Dark overcast", "Drizzle",
-        "Rain", "Thunder", "Thunderstorm", "Hurricane", "Shower", "Sandstorm"};
+    // The weathers by name: the game keys its types by the joaat hash of the
+    // name, so each button looks its type up (spellings tried in turn).
+    struct NamedWeather
+    {
+        const char* label;
+        const char* names[4];
+    };
+    const NamedWeather kWeather[] = {
+        {"High pressure", {"highpressure"}}, {"Sunny", {"sunny", "extrasunny", "clear"}}, {"Misty", {"misty"}},
+        {"Fog", {"fog", "foggy"}}, {"Clouds", {"clouds", "cloudy"}}, {"Overcast", {"overcast"}},
+        {"Dark overcast", {"overcastdark", "dark_overcast", "darkovercast", "overcast_dark"}}, {"Drizzle", {"drizzle"}},
+        {"Rain", {"rain"}}, {"Thunder", {"thunder"}}, {"Thunderstorm", {"thunderstorm", "thunder_storm", "storm"}},
+        {"Hurricane", {"hurricane"}}, {"Shower", {"shower", "showers"}}, {"Sandstorm", {"sandstorm", "sand_storm"}},
+        {"Smog", {"smog"}}, {"Clearing", {"clearing"}}, {"Haze", {"haze"}}};
+
+    std::uint32_t Joaat(const char* s)
+    {
+        std::uint32_t h = 0;
+        for (; *s; ++s)
+        {
+            const char c = (*s >= 'A' && *s <= 'Z') ? static_cast<char>(*s - 'A' + 'a') : *s;
+            h += static_cast<unsigned char>(c);
+            h += h << 10;
+            h ^= h >> 6;
+        }
+        h += h << 3;
+        h ^= h >> 11;
+        h += h << 15;
+        return h;
+    }
+
+    // A type's name, if it is one of ours.
+    std::string WeatherName(std::uint32_t hash)
+    {
+        for (const NamedWeather& w : kWeather)
+            for (const char* n : w.names)
+                if (n && Joaat(n) == hash)
+                    return w.label;
+        char b[16];
+        std::snprintf(b, sizeof(b), "%08x", hash);
+        return b;
+    }
+
     const char* const kAspects[] = {"9:16 (vertical)", "16:9", "4:5", "1:1", "2.39:1 (scope)", "Full (as shown)"};
     const char* const kBokeh[] = {"Circle", "Hexagon", "Octagon", "Anamorphic oval"};
 
@@ -68,9 +108,16 @@ namespace
         const bool f4 = runtime->is_key_pressed(VK_F4) || (f4Async && !f4Was && !runtime->is_key_down(VK_F4));
         f6Was = f6Async || runtime->is_key_down(VK_F6);
         f4Was = f4Async || runtime->is_key_down(VK_F4);
-        if (f6)
+        // One press can be seen twice (async a frame before ReShade): a second
+        // toggle within a third of a second is the same press.
+        static ULONGLONG f6At = 0, f4At = 0;
+        const ULONGLONG nowMs = GetTickCount64();
+        if (f6 && nowMs - f6At > 330)
+        {
+            f6At = nowMs;
             g_shown = !g_shown;
-        if (f4)
+        }
+        if (f4 && nowMs - f4At > 330 && (f4At = nowMs, true))
         {
             if (runtime->is_key_down(VK_SHIFT))
                 vice::SaveBufferNow();
@@ -157,31 +204,56 @@ namespace
             if (!env.overrideClock)
                 ImGui::TextDisabled("Recorded: %.2f h", env.clockNow);
             changed |= ImGui::Checkbox("Weather", &env.overrideWeather);
-            ImGui::TextDisabled("Now: type %u -> %u", env.weatherNow, env.weatherNext);
-            for (int i = 0; i < static_cast<int>(std::size(kWeather)); ++i)
+            static std::vector<std::uint32_t> types;
+            static ULONGLONG typesAt = 0;
+            if (types.empty() && GetTickCount64() - typesAt > 2000)
             {
-                if (i % 3)
+                typesAt = GetTickCount64();
+                types = vice::game::WeatherTypes();
+                if (!types.empty())
+                {
+                    std::string line = "weather types (" + std::to_string(types.size()) + "):";
+                    for (std::size_t i = 0; i < types.size(); ++i)
+                        line += " " + std::to_string(i) + "=" + WeatherName(types[i]);
+                    vice::log::Line(line);
+                }
+            }
+            auto nameOf = [&](std::uint32_t index) {
+                return index < types.size() ? WeatherName(types[index]) : std::string("#") + std::to_string(index);
+            };
+            ImGui::TextDisabled("Now: %s -> %s", nameOf(env.weatherNow).c_str(), nameOf(env.weatherNext).c_str());
+            int shown = 0;
+            for (const NamedWeather& w : kWeather)
+            {
+                int index = -1;
+                for (const char* n : w.names)
+                    for (std::size_t i = 0; n && index < 0 && i < types.size(); ++i)
+                        if (types[i] == Joaat(n))
+                            index = static_cast<int>(i);
+                if (index < 0)
+                    continue;
+                if (shown++ % 3)
                     ImGui::SameLine();
-                const bool on = env.overrideWeather && env.weather == static_cast<std::uint32_t>(i);
+                const bool on = env.overrideWeather && env.weather == static_cast<std::uint32_t>(index);
                 if (on)
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.2f, 0.7f, 0.4f, 1.0f));
-                if (ImGui::Button(kWeather[i], ImVec2(110, 0)))
+                if (ImGui::Button(w.label, ImVec2(120, 0)))
                 {
                     env.overrideWeather = true;
-                    env.weather = static_cast<std::uint32_t>(i);
+                    env.weather = static_cast<std::uint32_t>(index);
                     changed = true;
                 }
                 if (on)
                     ImGui::PopStyleColor();
             }
             int index = static_cast<int>(env.weather);
-            if (ImGui::SliderInt("Type index", &index, 0, 31))
+            const int last = types.empty() ? 255 : static_cast<int>(types.size()) - 1;
+            if (ImGui::SliderInt("Any type", &index, 0, last, nameOf(static_cast<std::uint32_t>(index)).c_str()))
             {
                 env.weather = static_cast<std::uint32_t>(index);
                 env.overrideWeather = true;
                 changed = true;
             }
-            ImGui::TextDisabled("Names are a best guess: the index is what the game uses");
             if (changed)
                 vice::SetEnvironment(env);
         }
@@ -219,7 +291,7 @@ namespace
                 vice::SetHoldWorld(hold);
             if (vice::probe::Running())
                 ImGui::TextDisabled("Probing... (results in ViceRecorder.log)");
-            else if (ImGui::Button("Probe camera and nearest car (3 s)"))
+            else if (ImGui::Button("Probe camera and nearest car"))
                 vice::probe::Start(3000);
         }
 

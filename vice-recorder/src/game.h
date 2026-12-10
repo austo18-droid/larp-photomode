@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <vector>
 #include <string>
 
 namespace vice::game
@@ -58,6 +59,8 @@ namespace vice::game
     bool WriteClock(const Clock& in);
     bool ReadWeather(Weather& out);
     bool WriteWeather(const Weather& in);
+    // Each weather type's name hash (joaat of its name), by index.
+    std::vector<std::uint32_t> WeatherTypes();
 
     // The world held still with a pause bit of our own (0x40; photo mode uses 0x80).
     void Hold(bool on);

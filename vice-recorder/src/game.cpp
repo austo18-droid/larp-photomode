@@ -11,6 +11,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <vector>
 
 extern "C" std::uintptr_t g_viceCameraOriginal = 0;
 extern "C" void ViceCameraHook();
@@ -464,7 +465,44 @@ namespace vice::game
                 Write(inst + phys, theirs);
             }
         }
+        // The draw handler keeps the matrices the entity is drawn with (+0x40,
+        // and +0x80, the frame before): while the world is held nothing copies
+        // ours there, so they are written too, if they are where the entity was.
+        std::uintptr_t draw = 0;
+        float was[16];
+        if (Read(entity + 0x28, draw) && draw > 0x10000 && Read(entity + R("ped_right_vec"), was))
+            for (std::uintptr_t at : {draw + 0x40, draw + 0x80})
+            {
+                float theirs[16];
+                if (!Read(at, theirs))
+                    continue;
+                const float dx = theirs[12] - was[12], dy = theirs[13] - was[13], dz = theirs[14] - was[14];
+                if (dx * dx + dy * dy + dz * dz > 4.0f)
+                    continue;
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        theirs[r * 4 + c] = (&in.right)[r][c];
+                Write(at, theirs);
+            }
         return Write(entity + R("ped_right_vec"), raw);
+    }
+
+    std::vector<std::uint32_t> WeatherTypes()
+    {
+        std::vector<std::uint32_t> out;
+        const std::uintptr_t w = g_base + R("weather_struct");
+        std::uint32_t count = 0;
+        std::uintptr_t types = 0;
+        if (!g_base || !Read(w, count) || !Read(w + 0x38, types) || count == 0 || count > 1024 || types < 0x10000)
+            return out;
+        for (std::uint32_t i = 0; i < count; ++i)
+        {
+            std::uint32_t h = 0;
+            if (!Read(types + i * 0x38ull, h))
+                break;
+            out.push_back(h);
+        }
+        return out;
     }
 
     std::uint64_t FrameCalls() { return g_frameCalls.load(); }

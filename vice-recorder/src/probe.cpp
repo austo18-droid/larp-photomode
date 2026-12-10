@@ -346,6 +346,12 @@ namespace vice::probe
             }
 
             DumpWeather();
+            // The debug-register watch closes the game (seen 2026-12-10): off.
+            if (true)
+            {
+                log::Line("probe: done (memory scans only)");
+                return;
+            }
             g_count = 0;
             g_veh = AddVectoredExceptionHandler(1, Handler);
             const std::uintptr_t addr[4] = {cam + 0x30, cam + 0x34, car ? car + 0x70 : 0, car ? car + 0x74 : 0};
