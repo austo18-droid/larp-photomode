@@ -283,6 +283,7 @@ namespace
                     lastFrameAt = now;
                 }
                 ImGui::Text("Drawn camera asked: %.0f /s", frameRate);
+                ImGui::TextWrapped("%s", vice::game::CameraSources().c_str());
             }
             ImGui::Text("World held: %s   entities to pose: %u", p.holding ? "yes" : "no", p.posed);
             ImGui::Text("Physics matrix: %s", p.physicsOffset >= 0 ? "found" : p.physicsOffset == -1 ? "not looked yet" : "not found");

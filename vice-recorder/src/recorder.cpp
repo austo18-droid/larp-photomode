@@ -123,7 +123,7 @@ namespace
     std::uint64_t g_clipListSequence = 0;
     std::vector<ed::ClipInfo> g_clipList;
     std::uint64_t g_inMs = 0, g_outMs = 0;
-    bool g_holdWorld = true;
+    bool g_holdWorld = false; // a pause bit freezes what is drawn (seen 2026-12-10): off by default
     std::string g_toast;
     bool g_toastGood = true;
     ULONGLONG g_toastAt = 0;

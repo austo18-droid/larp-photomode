@@ -47,6 +47,7 @@ namespace vice::game
     void SetCameraCallback(CameraFn fn);
 
     bool ReadCamera(float (&rows)[4][4], float& fov);
+    std::string CameraSources(); // diagnostics: the drawn frames' and the cached block's positions
 
     // Every live entity of a pool.
     void ForEachEntity(Kind kind, const std::function<void(std::uintptr_t entity)>& fn);

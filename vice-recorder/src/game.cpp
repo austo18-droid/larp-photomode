@@ -59,6 +59,14 @@ namespace vice::game
         float g_overrideFov = 0.0f;
         std::atomic<ULONGLONG> g_overrideAt{0};
         std::atomic<std::uint64_t> g_frameCalls{0};
+        struct Drawn
+        {
+            float rows[4][4] = {};
+            float fov = 0.0f;
+            ULONGLONG at = 0;
+        };
+        std::mutex g_drawnLock;
+        Drawn g_drawn[2];
 
         std::uintptr_t R(const char* name)
         {
@@ -309,6 +317,21 @@ namespace vice::game
         {
             const void* frame = g_getFrameOriginal(which);
             g_frameCalls.fetch_add(1, std::memory_order_relaxed);
+            // The game's own drawn camera, kept for recording (before ours goes in).
+            if (frame)
+            {
+                float rows[4][4];
+                float fov = 0.0f;
+                if (ReadBytes(reinterpret_cast<std::uintptr_t>(frame), rows, sizeof(rows)) &&
+                    ReadBytes(reinterpret_cast<std::uintptr_t>(frame) + 0x50, &fov, 4))
+                {
+                    std::lock_guard<std::mutex> lock(g_drawnLock);
+                    Drawn& d = g_drawn[which ? 1 : 0];
+                    std::memcpy(d.rows, rows, sizeof(rows));
+                    d.fov = fov;
+                    d.at = GetTickCount64();
+                }
+            }
             const ULONGLONG at = g_overrideAt.load(std::memory_order_relaxed);
             if (!at || GetTickCount64() - at > 250 || !frame)
                 return frame;
@@ -372,9 +395,33 @@ namespace vice::game
         g_camera = std::move(fn);
     }
 
+    // The camera the game draws with (its frame getter's frame), else the cached block.
     bool ReadCamera(float (&rows)[4][4], float& fov)
     {
+        {
+            std::lock_guard<std::mutex> lock(g_drawnLock);
+            const ULONGLONG now = GetTickCount64();
+            for (const Drawn& d : g_drawn)
+                if (d.at && now - d.at < 500 && d.fov > 1.0f && d.fov < 170.0f)
+                {
+                    std::memcpy(rows, d.rows, sizeof(rows));
+                    fov = d.fov;
+                    return true;
+                }
+        }
         return g_base && Read(g_base + R("cam_mat_base"), rows) && Read(g_base + R("cam_fov_deg"), fov);
+    }
+
+    std::string CameraSources()
+    {
+        char b[256];
+        float cached[4][4] = {};
+        Read(g_base + R("cam_mat_base"), cached);
+        std::lock_guard<std::mutex> lock(g_drawnLock);
+        std::snprintf(b, sizeof(b), "drawn A %.1f %.1f %.1f (fov %.0f)  B %.1f %.1f %.1f  cached %.1f %.1f %.1f",
+            g_drawn[0].rows[3][0], g_drawn[0].rows[3][1], g_drawn[0].rows[3][2], g_drawn[0].fov, g_drawn[1].rows[3][0],
+            g_drawn[1].rows[3][1], g_drawn[1].rows[3][2], cached[3][0], cached[3][1], cached[3][2]);
+        return b;
     }
 
     void ForEachEntity(Kind kind, const std::function<void(std::uintptr_t)>& fn)
