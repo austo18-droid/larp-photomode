@@ -39,6 +39,28 @@ const OUR_BIT: u8 = 0x80;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The game's wrapper of the console's `XAppCaptureTakeScreenshot(user,
+/// result)`: `mov rax, rsp; push rdi; sub rsp, 30h`. Larp answers the call
+/// with "not supported", so a screenshot the game asks for is never taken.
+const SHOT_RVA: usize = 0x55D_E988;
+const SHOT_ENTRY: [u8; 8] = [0x48, 0x8B, 0xC4, 0x57, 0x48, 0x83, 0xEC, 0x30];
+/// The game asked for a screenshot: the next present saves one.
+pub static SHOT: AtomicBool = AtomicBool::new(false);
+
+/// In place of the wrapper: the next presented frame is saved as a PNG,
+/// and the game is told the screenshot was taken. Only a short id is
+/// written into its result (its size differs between SDK versions).
+extern "system" fn take_screenshot(_user: usize, result: *mut u8) -> i32 {
+    SHOT.store(true, Ordering::Release);
+    log::line("game: the game asked for a screenshot (its own photo mode or capture); saving the next frame");
+    if !result.is_null() {
+        let id = b"larp-photo\0";
+        // SAFETY: the caller's result, larger than this id.
+        unsafe { std::ptr::copy_nonoverlapping(id.as_ptr(), result, id.len()) };
+    }
+    0
+}
+
 static HOLDING: AtomicBool = AtomicBool::new(false);
 static HOOKED_SEEN: AtomicBool = AtomicBool::new(false);
 
@@ -154,6 +176,13 @@ pub fn install() {
                 Some(orig) => {
                     ORIGINAL.store(orig, Ordering::Release);
                     log::line(&format!("game: found at {base:#x}; camera hook placed"));
+                    // SAFETY: as above; the replacement has the wrapper's signature.
+                    let shot = unsafe { crate::hook::detour(base + SHOT_RVA, &SHOT_ENTRY, &[], take_screenshot as usize) };
+                    log::line(if shot.is_some() {
+                        "game: screenshots the game asks for are saved"
+                    } else {
+                        "game: the screenshot hook could not be placed"
+                    });
                 }
                 None => {
                     BASE.store(0, Ordering::Release);

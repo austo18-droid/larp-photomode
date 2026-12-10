@@ -117,7 +117,7 @@ fn once(flag: &AtomicBool, text: &str) {
 }
 
 fn frame(sc: *mut c_void) {
-    if !larp_photo::on() {
+    if !larp_photo::on() && !crate::game::SHOT.load(Ordering::Relaxed) {
         return;
     }
     // Never unwind into the caller's frame.
@@ -245,6 +245,8 @@ unsafe fn frame_inner(raw: *mut c_void) -> Option<()> {
             larp_photo::Present::Capture { sample } => Some(sample),
             _ => None,
         };
+        // A screenshot the game asked for: this frame, as it is.
+        let shot = sample.is_none() && crate::game::SHOT.swap(false, Ordering::AcqRel);
 
         let mut device: Option<ID3D12Device> = None;
         back.GetDevice(&mut device).ok()?;
@@ -275,7 +277,7 @@ unsafe fn frame_inner(raw: *mut c_void) -> Option<()> {
         };
 
         let mut read = None;
-        if sample.is_some() {
+        if sample.is_some() || shot {
             let (f, total) = footprint(&g.device, &desc);
             if g.readback.as_ref().is_none_or(|(_, s)| *s < total) {
                 g.readback = buffer(&g.device, total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST).map(|b| (b, total));
@@ -337,6 +339,24 @@ unsafe fn frame_inner(raw: *mut c_void) -> Option<()> {
             wait(&g.fence, g.event, value);
         }
 
+        if let (true, Some(f), Some((rb, _))) = (shot, read, g.readback.as_ref()) {
+            let mut data = std::ptr::null_mut();
+            if rb.Map(0, None, Some(&mut data)).is_ok() {
+                let pitch = f.Footprint.RowPitch as usize;
+                let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+                for y in 0..h as usize {
+                    let row = std::slice::from_raw_parts((data as *const u8).add(y * pitch), w as usize * 4);
+                    for px in row.chunks_exact(4) {
+                        match order {
+                            larp_photo::Order::Rgba => rgba.extend_from_slice(&[px[0], px[1], px[2], 255]),
+                            larp_photo::Order::Bgra => rgba.extend_from_slice(&[px[2], px[1], px[0], 255]),
+                        }
+                    }
+                }
+                rb.Unmap(0, None);
+                crate::png::save(rgba, w, h);
+            }
+        }
         if let (Some(sample), Some(f), Some((rb, _))) = (sample, read, g.readback.as_ref()) {
             let mut data = std::ptr::null_mut();
             if rb.Map(0, None, Some(&mut data)).is_ok() {
