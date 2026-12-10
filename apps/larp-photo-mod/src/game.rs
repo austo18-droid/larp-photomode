@@ -5,11 +5,17 @@
 //! the camera at `cam_mat_base` (four rows of four floats; the vertical
 //! field of view in degrees after it) into the viewports the frame is drawn
 //! with. After the callee returns, the photo camera is written over the
-//! game's. While photo mode holds time still the game's time scale is kept
-//! at zero, and given back after.
+//! game's.
+//!
+//! Time: the game keeps its pause reasons as bits of one byte (set with
+//! `or`, cleared with `and not`, at game+0x2226990 / +0x22269A0); any bit
+//! set pauses the world. Photo mode sets a bit of its own (0x80) while it
+//! holds time, from the input thread, so it is let go even if the camera
+//! update stops running while paused. (The time scale proved no good: a
+//! dozen places in the game write it each frame.)
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use windows::Win32::System::Memory::{
@@ -28,11 +34,13 @@ const UPDATE_RVA: usize = 0xA8_1940;
 const UPDATE_ENTRY: [u8; 7] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53];
 const CAM_MAT: usize = 0xA02_CF40;
 const CAM_FOV: usize = 0xA02_CF90;
-const TIME_SCALE: usize = 0x6DF_5B80;
+const PAUSED: usize = 0x744_6278;
+const OUR_BIT: u8 = 0x80;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static HELD_FROM: AtomicU32 = AtomicU32::new(u32::MAX);
+static HOLDING: AtomicBool = AtomicBool::new(false);
+static HOOKED_SEEN: AtomicBool = AtomicBool::new(false);
 
 fn readable(at: usize, len: usize) -> bool {
     let mut m = MEMORY_BASIC_INFORMATION::default();
@@ -78,17 +86,11 @@ fn find() -> Option<usize> {
 
 extern "C" fn camera_after() {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
+    if base == 0 || !larp_photo::on() {
         return;
     }
-    let scale = (base + TIME_SCALE) as *mut f32;
-    if !larp_photo::on() {
-        let was = HELD_FROM.swap(u32::MAX, Ordering::AcqRel);
-        if was != u32::MAX {
-            // SAFETY: the game's time scale, a float in its data.
-            unsafe { scale.write_volatile(f32::from_bits(was)) };
-        }
-        return;
+    if !HOOKED_SEEN.swap(true, Ordering::Relaxed) {
+        log::line("game: the camera hook runs with photo mode on");
     }
     let mat = (base + CAM_MAT) as *mut larp_photo::Rows;
     let fov = (base + CAM_FOV) as *mut f32;
@@ -96,24 +98,29 @@ extern "C" fn camera_after() {
     unsafe {
         let title = mat.read_volatile();
         let title_fov = fov.read_volatile();
-        let (ours, freeze) = larp_photo::with(|p| (p.camera(&title, title_fov), p.freeze()));
-        if let Some((rows, f)) = ours {
+        if let Some((rows, f)) = larp_photo::with(|p| p.camera(&title, title_fov)) {
             mat.write_volatile(rows);
             fov.write_volatile(f);
         }
-        if freeze {
-            if HELD_FROM.load(Ordering::Acquire) == u32::MAX {
-                let now = scale.read_volatile();
-                HELD_FROM.store(if now > 0.0 { now.to_bits() } else { 1f32.to_bits() }, Ordering::Release);
-            }
-            scale.write_volatile(0.0);
-        } else {
-            let was = HELD_FROM.swap(u32::MAX, Ordering::AcqRel);
-            if was != u32::MAX {
-                scale.write_volatile(f32::from_bits(was));
-            }
-        }
     }
+}
+
+/// Holds the world still (`on`) or lets it go, with the game's pause bits.
+pub fn hold(on: bool) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || HOLDING.load(Ordering::Relaxed) == on {
+        return;
+    }
+    HOLDING.store(on, Ordering::Relaxed);
+    // SAFETY: the game's pause byte, in its data; changed atomically, as the game's own
+    // `or`/`and` change it.
+    let byte = unsafe { &*((base + PAUSED) as *const AtomicU8) };
+    if on {
+        byte.fetch_or(OUR_BIT, Ordering::SeqCst);
+    } else {
+        byte.fetch_and(!OUR_BIT, Ordering::SeqCst);
+    }
+    log::line(if on { "game: world held (pause bit set)" } else { "game: world let go" });
 }
 
 /// In place of the callee (four register arguments at most; its caller

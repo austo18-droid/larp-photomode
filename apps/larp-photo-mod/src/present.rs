@@ -8,9 +8,8 @@
 //! The queue a thread last submitted to is the one that presents on it, so
 //! at a present our copies go on that queue, after Larp's work for the
 //! frame: a sample is read back from the back buffer before anything of
-//! ours is drawn on it, then the menu is copied over it. We wait for them
-//! before the present goes on (photo mode only: with it off a present costs
-//! one flag read).
+//! ours is drawn on it, then the menu is copied over it. Only a sample is
+//! waited for; with photo mode off a present costs one flag read.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -83,16 +82,25 @@ unsafe extern "system" fn present1_hook(
     unsafe { f(sc, sync, flags, params) }
 }
 
-/// What we keep on Larp's device.
-struct Gpu {
-    device: ID3D12Device,
+/// One frame's recording: reused once the card is done with it.
+struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
+    upload: Option<(ID3D12Resource, u64)>,
+    /// The fence value its last submission signals.
+    value: u64,
+}
+
+/// What we keep on Larp's device. Three slots, so drawing the menu never
+/// waits for the card; only a sample being read back does.
+struct Gpu {
+    device: ID3D12Device,
+    slots: Vec<Slot>,
+    next: usize,
     fence: ID3D12Fence,
     value: u64,
     event: HANDLE,
     readback: Option<(ID3D12Resource, u64)>,
-    upload: Option<(ID3D12Resource, u64)>,
     panel: Option<(Vec<(String, bool)>, crate::text::Painted)>,
 }
 
@@ -182,13 +190,26 @@ fn footprint(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> (D3D12_PLACED
 fn new_gpu(device: ID3D12Device) -> Option<Gpu> {
     // SAFETY: plain creation on a live device.
     unsafe {
-        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-        let list: ID3D12GraphicsCommandList =
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
-        list.Close().ok()?;
+        let mut slots = Vec::new();
+        for _ in 0..3 {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+            list.Close().ok()?;
+            slots.push(Slot { allocator, list, upload: None, value: 0 });
+        }
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
         let event = CreateEventW(None, false, false, None).ok()?;
-        Some(Gpu { device, allocator, list, fence, value: 0, event, readback: None, upload: None, panel: None })
+        Some(Gpu { device, slots, next: 0, fence, value: 0, event, readback: None, panel: None })
+    }
+}
+
+/// Waits until the card has passed fence value `value`.
+unsafe fn wait(fence: &ID3D12Fence, event: HANDLE, value: u64) {
+    unsafe {
+        if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
+            WaitForSingleObject(event, 2000);
+        }
     }
 }
 
@@ -240,9 +261,13 @@ unsafe fn frame_inner(raw: *mut c_void) -> Option<()> {
         }
         let panel = g.panel.as_ref().map(|(_, p)| p).filter(|p| !lines.is_empty() && p.width <= w && p.height <= h);
 
-        g.allocator.Reset().ok()?;
-        g.list.Reset(&g.allocator, None).ok()?;
-        let list = &g.list;
+        let i = g.next;
+        g.next = (g.next + 1) % g.slots.len();
+        wait(&g.fence, g.event, g.slots[i].value);
+        let slot = &mut g.slots[i];
+        slot.allocator.Reset().ok()?;
+        slot.list.Reset(&slot.allocator, None).ok()?;
+        let list = &slot.list;
         let mut state = D3D12_RESOURCE_STATE_PRESENT;
         let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
             list.ResourceBarrier(&[transition(&back, *state, next)]);
@@ -274,10 +299,10 @@ unsafe fn frame_inner(raw: *mut c_void) -> Option<()> {
                 ..Default::default()
             };
             let (f, total) = footprint(&g.device, &pdesc);
-            if g.upload.as_ref().is_none_or(|(_, s)| *s < total) {
-                g.upload = buffer(&g.device, total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ).map(|b| (b, total));
+            if slot.upload.as_ref().is_none_or(|(_, s)| *s < total) {
+                slot.upload = buffer(&g.device, total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ).map(|b| (b, total));
             }
-            if let Some((up, _)) = g.upload.as_ref() {
+            if let Some((up, _)) = slot.upload.as_ref() {
                 let mut data = std::ptr::null_mut();
                 if up.Map(0, None, Some(&mut data)).is_ok() {
                     let pitch = f.Footprint.RowPitch as usize;
@@ -305,10 +330,11 @@ unsafe fn frame_inner(raw: *mut c_void) -> Option<()> {
         list.Close().ok()?;
         queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().ok()?)]);
         g.value += 1;
-        queue.Signal(&g.fence, g.value).ok()?;
-        if g.fence.GetCompletedValue() < g.value {
-            g.fence.SetEventOnCompletion(g.value, g.event).ok()?;
-            WaitForSingleObject(g.event, 2000);
+        let value = g.value;
+        queue.Signal(&g.fence, value).ok()?;
+        g.slots[i].value = value;
+        if read.is_some() {
+            wait(&g.fence, g.event, value);
         }
 
         if let (Some(sample), Some(f), Some((rb, _))) = (sample, read, g.readback.as_ref()) {
