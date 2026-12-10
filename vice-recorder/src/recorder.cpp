@@ -572,7 +572,7 @@ namespace
                 continue; // not alive (or another model) now
             const auto other = later.find(s.entity);
             const Matrix m = other != later.end() ? Blend(s.matrix, other->second->matrix, u) : s.matrix;
-            vice::game::WriteMatrix(static_cast<std::uintptr_t>(s.entity), m);
+            vice::game::WriteMatrix(static_cast<std::uintptr_t>(s.entity), m, s.kind == static_cast<std::uint8_t>(vice::game::Kind::Vehicle));
         }
         if (!g_env.overrideClock)
             vice::game::WriteClock(a.clock);

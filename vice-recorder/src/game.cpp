@@ -119,6 +119,19 @@ namespace vice::game
             }
         }
 
+        bool WriteBytes(std::uintptr_t at, const void* in, std::size_t n)
+        {
+            __try
+            {
+                std::memcpy(reinterpret_cast<void*>(at), in, n);
+                return true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                return false;
+            }
+        }
+
         // rvas.json: every "name": "0x..." pair, whatever its section.
         void LoadRvas()
         {
@@ -335,17 +348,19 @@ namespace vice::game
             const ULONGLONG at = g_overrideAt.load(std::memory_order_relaxed);
             if (!at || GetTickCount64() - at > 250 || !frame)
                 return frame;
-            alignas(64) thread_local unsigned char mine[2][kFrameBytes];
-            unsigned char* out = mine[which ? 1 : 0];
-            if (!ReadBytes(reinterpret_cast<std::uintptr_t>(frame), out, kFrameBytes))
-                return frame;
+            // Ours goes into the game's own frame: some readers keep the frame's
+            // address and read it later, so a copy would not reach them.
+            float rows[4][4];
+            float fov;
             {
                 std::lock_guard<std::mutex> lock(g_overrideLock);
-                std::memcpy(out, g_overrideRows, sizeof(g_overrideRows));
-                if (g_overrideFov > 1.0f)
-                    std::memcpy(out + 0x50, &g_overrideFov, 4);
+                std::memcpy(rows, g_overrideRows, sizeof(rows));
+                fov = g_overrideFov;
             }
-            return out;
+            WriteBytes(reinterpret_cast<std::uintptr_t>(frame), rows, sizeof(rows));
+            if (fov > 1.0f)
+                WriteBytes(reinterpret_cast<std::uintptr_t>(frame) + 0x50, &fov, 4);
+            return frame;
         }
     }
 
@@ -484,7 +499,7 @@ namespace vice::game
         return -2;
     }
 
-    bool WriteMatrix(std::uintptr_t entity, const Matrix& in)
+    bool WriteMatrix(std::uintptr_t entity, const Matrix& in, bool drawn)
     {
         float raw[16];
         if (!Read(entity + R("ped_right_vec"), raw))
@@ -520,7 +535,7 @@ namespace vice::game
         // ours there, so they are written too, if they are where the entity was.
         std::uintptr_t draw = 0;
         float was[16];
-        if (Read(entity + 0x28, draw) && draw > 0x10000 && Read(entity + R("ped_right_vec"), was))
+        if (drawn && Read(entity + 0x28, draw) && draw > 0x10000 && Read(entity + R("ped_right_vec"), was))
             for (std::uintptr_t at : {draw + 0x40, draw + 0x80})
             {
                 float theirs[16];

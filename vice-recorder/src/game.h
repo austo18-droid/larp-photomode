@@ -52,7 +52,8 @@ namespace vice::game
     // Every live entity of a pool.
     void ForEachEntity(Kind kind, const std::function<void(std::uintptr_t entity)>& fn);
     bool ReadMatrix(std::uintptr_t entity, Matrix& out);
-    bool WriteMatrix(std::uintptr_t entity, const Matrix& in);
+    // drawn: also the draw handler's matrices (vehicles; the world may be held).
+    bool WriteMatrix(std::uintptr_t entity, const Matrix& in, bool drawn = false);
     std::uint64_t ModelHash(std::uintptr_t entity);
     std::uintptr_t PlayerPed();
 
