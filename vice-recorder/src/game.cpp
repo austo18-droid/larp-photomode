@@ -67,6 +67,13 @@ namespace vice::game
         float g_overrideFov = 0.0f;
         std::atomic<ULONGLONG> g_overrideAt{0};
         std::atomic<std::uint64_t> g_frameCalls{0};
+        // F9 test: which write moves the picture. 0 off; 1 the frame hooks
+        // (getter, copies, cached block); 2 the render frames (four blocks
+        // 0x730 apart after cam_render_frames, where the probe found copies).
+        std::atomic<int> g_testMode{0};
+        constexpr std::uintptr_t kRenderFrame0 = 0xA94BF80;
+        constexpr std::uintptr_t kRenderFrameStride = 0x730;
+        float g_testRows[4][4] = {};
         // Poses for the game's thread: applied once a frame there, the entities frozen.
         std::mutex g_poseLock;
         std::vector<Pose> g_poses;
@@ -314,6 +321,39 @@ namespace vice::game
             g_cameraCalls.fetch_add(1, std::memory_order_relaxed);
             detail::ApplyPoses();
             detail::ApplyFocus();
+            const int test = g_testMode.load();
+            if (test)
+            {
+                float live[4][4];
+                if (Read(g_base + R("cam_mat_base"), live))
+                {
+                    live[3][2] += 5.0f;
+                    if (test == 1)
+                    {
+                        std::lock_guard<std::mutex> lock(g_overrideLock);
+                        std::memcpy(g_overrideRows, live, sizeof(live));
+                        Read(g_base + R("cam_fov_deg"), g_overrideFov);
+                        g_overrideAt = GetTickCount64();
+                    }
+                    else
+                    {
+                        std::memcpy(g_testRows, live, sizeof(live));
+                        for (int k = 0; k < 4; ++k)
+                        {
+                            const std::uintptr_t at = g_base + kRenderFrame0 + k * kRenderFrameStride;
+                            float theirs[4][4];
+                            if (Read(at, theirs))
+                            {
+                                // Only where it still looks like a camera at the live position.
+                                const float dz = theirs[3][2] - (live[3][2] - 5.0f);
+                                if (std::fabs(theirs[3][0] - live[3][0]) < 3.0f && std::fabs(theirs[3][1] - live[3][1]) < 3.0f &&
+                                    std::fabs(dz) < 6.0f)
+                                    Write(at, live);
+                            }
+                        }
+                    }
+                }
+            }
             const std::uintptr_t mat = g_base + R("cam_mat_base");
             const std::uintptr_t fovAt = g_base + R("cam_fov_deg");
             CameraFn fn;
@@ -426,6 +466,31 @@ namespace vice::game
     }
 
     std::uint64_t CopiesPatched() { return g_copiesPatched.load(); }
+
+    int NextTestMode()
+    {
+        const int m = (g_testMode.load() + 1) % 3;
+        g_testMode = m;
+        static const char* const names[] = {"off", "frame hooks (getter, copies, cached)", "render frames"};
+        log::Line(std::string("camera test (camera lifted 5 m): ") + names[m]);
+        if (!m)
+            g_overrideAt = 0;
+        return m;
+    }
+
+    std::string RenderFramesText()
+    {
+        std::string out;
+        for (int k = 0; k < 4; ++k)
+        {
+            float f[4][4] = {};
+            Read(g_base + kRenderFrame0 + k * kRenderFrameStride, f);
+            char b[96];
+            std::snprintf(b, sizeof(b), " [%d] %.1f %.1f %.1f", k, f[3][0], f[3][1], f[3][2]);
+            out += b;
+        }
+        return out;
+    }
 
     namespace detail
     {

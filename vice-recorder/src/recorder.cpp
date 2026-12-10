@@ -1632,6 +1632,16 @@ namespace
         // The playback bar's keys (Redemption's defaults), with the editor
         // closed: the open editor sends its own commands for them.
         {
+            if (g_llOn.load() && g_llPresses[VK_F9].exchange(0) > 0)
+            {
+                vice::game::NextTestMode();
+                float rows[4][4];
+                float fov;
+                vice::game::ReadCamera(rows, fov);
+                char b[160];
+                std::snprintf(b, sizeof(b), "camera now %.1f %.1f %.1f; render frames:", rows[3][0], rows[3][1], rows[3][2]);
+                vice::log::Line(b + vice::game::RenderFramesText());
+            }
             struct Edge { int vk; bool was; };
             static Edge edges[] = {{'K', false}, {VK_OEM_COMMA, false}, {VK_OEM_PERIOD, false}, {VK_OEM_4, false},
                 {VK_OEM_6, false}, {VK_F11, false}, {VK_F7, false}};

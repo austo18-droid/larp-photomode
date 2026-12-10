@@ -91,6 +91,8 @@ namespace vice::game
     // instance keeps its own matrix (-1 not looked yet, -2 not found).
     std::uint64_t CameraCalls();
     std::uint64_t FrameCalls();
-    std::uint64_t CopiesPatched(); // copies of the live camera frame given our camera // the drawn camera's frame asked for (0: that hook is not in)
+    std::uint64_t CopiesPatched();
+    int NextTestMode();           // F9: the camera test's next mode (logged)
+    std::string RenderFramesText(); // the render frames' positions (log) // copies of the live camera frame given our camera // the drawn camera's frame asked for (0: that hook is not in)
     int PhysicsMatrixOffset();
 }
