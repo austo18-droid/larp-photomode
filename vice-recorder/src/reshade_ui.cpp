@@ -1,0 +1,268 @@
+// Vice Recorder's own panel and its picture capture, as a ReShade add-on:
+// ViceRecorder.dll registers itself once ReShade is in the process (Larp
+// loads the DLL first, ReShade comes with the game's Direct3D 12).
+//
+// F6 shows or hides the panel. Its sections: Clips (record, save, open),
+// World (time of day, weather), Lens (depth of field, focus on the car),
+// Export (format, motion blur, video). Redemption Editor's editor (F1) keeps
+// the timeline, the camera markers, their blends and shakes.
+
+#define IMGUI_DISABLE_INCLUDE_IMCONFIG_H
+#include <imgui.h>
+#include <reshade.hpp>
+
+#include "log.h"
+#include "vice_api.h"
+
+#include <Windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
+namespace
+{
+    using namespace reshade::api;
+
+    std::atomic<bool> g_shown{true};
+
+    // The weather types in the game's order, as far as known (an index past
+    // these shows as a number).
+    const char* const kWeather[] = {"Sunny", "Misty", "Fog", "Clouds", "Overcast", "Dark overcast", "Drizzle",
+        "Rain", "Thunder", "Thunderstorm", "Hurricane", "Shower", "Sandstorm"};
+    const char* const kAspects[] = {"9:16 (vertical)", "16:9", "4:5", "1:1", "2.39:1 (scope)", "Full (as shown)"};
+    const char* const kBokeh[] = {"Circle", "Hexagon", "Octagon", "Anamorphic oval"};
+
+    void Section(const char* title)
+    {
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.36f, 0.62f, 1.0f));
+        ImGui::TextUnformatted(title);
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+    }
+
+    std::string Clock(std::uint64_t ms)
+    {
+        char t[32];
+        std::snprintf(t, sizeof(t), "%llu:%02llu.%01llu", static_cast<unsigned long long>(ms / 60000),
+            static_cast<unsigned long long>(ms / 1000 % 60), static_cast<unsigned long long>(ms / 100 % 10));
+        return t;
+    }
+
+    void DrawPanel(effect_runtime*)
+    {
+        static bool f6 = false;
+        const bool f6Now = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+        if (f6Now && !f6)
+            g_shown = !g_shown;
+        f6 = f6Now;
+        if (!g_shown || vice::ExportRunning() && !ImGui::GetIO().WantCaptureMouse)
+        {
+            // While exporting the panel stays out of the way, except its progress.
+            if (vice::ExportRunning())
+            {
+                const vice::ExportStatus s = vice::GetExportStatus();
+                ImGui::SetNextWindowPos(ImVec2(20, 20), ImGuiCond_Always);
+                ImGui::SetNextWindowBgAlpha(0.6f);
+                ImGui::Begin("Vice export", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
+                ImGui::Text("Exporting frame %u / %u  (sample %u / %u)  %ux%u", s.frame + 1, s.frames, s.sample + 1, s.samples, s.width, s.height);
+                ImGui::ProgressBar(s.frames ? static_cast<float>(s.frame) / s.frames : 0.0f, ImVec2(360, 0));
+                if (ImGui::Button("Cancel export"))
+                    vice::CancelExport();
+                ImGui::End();
+            }
+            return;
+        }
+
+        ImGui::SetNextWindowPos(ImVec2(20, 60), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(380, 720), ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("Vice Editor  (F6)", nullptr))
+        {
+            ImGui::End();
+            return;
+        }
+        const vice::PanelState p = vice::GetPanelState();
+
+        if (ImGui::CollapsingHeader("Clips", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            if (ImGui::Button(p.recording ? "Stop recording (F4)" : "Record (F4)"))
+                vice::ToggleRecording();
+            ImGui::SameLine();
+            if (ImGui::Button("Save last minute (Shift+F4)"))
+                vice::SaveBufferNow();
+            ImGui::TextDisabled("Replay buffer: %s held", Clock(p.bufferMs).c_str());
+            ImGui::BeginChild("clips", ImVec2(0, 120), true);
+            for (const std::string& name : p.clips)
+                if (ImGui::Selectable(name.c_str(), name == p.clipName))
+                    vice::OpenClip(name);
+            ImGui::EndChild();
+            if (p.clipOpen)
+            {
+                ImGui::Text("%s  %s / %s", p.clipName.c_str(), Clock(p.playheadMs).c_str(), Clock(p.durationMs).c_str());
+                if (ImGui::Button(p.paused ? "Play" : "Pause"))
+                    vice::PlayPause();
+                ImGui::SameLine();
+                if (ImGui::Button("From start"))
+                    vice::Seek(0);
+                ImGui::SameLine();
+                if (ImGui::Button("[ In"))
+                    vice::SetInOut(true);
+                ImGui::SameLine();
+                if (ImGui::Button("Out ]"))
+                    vice::SetInOut(false);
+                if (p.outMs > p.inMs)
+                    ImGui::TextDisabled("In %s, out %s", Clock(p.inMs).c_str(), Clock(p.outMs).c_str());
+                int at = static_cast<int>(p.playheadMs);
+                if (ImGui::SliderInt("##playhead", &at, 0, static_cast<int>(p.durationMs), ""))
+                    vice::Seek(static_cast<std::uint64_t>(at));
+                ImGui::TextDisabled("F1: the timeline, camera markers, blends and shakes");
+            }
+        }
+
+        if (ImGui::CollapsingHeader("World", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            vice::Environment env = vice::GetEnvironment();
+            bool changed = ImGui::Checkbox("Time of day", &env.overrideClock);
+            ImGui::SameLine();
+            changed |= ImGui::SliderFloat("##hours", &env.hours, 0.0f, 23.99f, "%.2f h");
+            if (!env.overrideClock)
+                ImGui::TextDisabled("Recorded: %.2f h", env.clockNow);
+            changed |= ImGui::Checkbox("Weather", &env.overrideWeather);
+            ImGui::TextDisabled("Now: type %u -> %u", env.weatherNow, env.weatherNext);
+            for (int i = 0; i < static_cast<int>(std::size(kWeather)); ++i)
+            {
+                if (i % 3)
+                    ImGui::SameLine();
+                const bool on = env.overrideWeather && env.weather == static_cast<std::uint32_t>(i);
+                if (on)
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.2f, 0.7f, 0.4f, 1.0f));
+                if (ImGui::Button(kWeather[i], ImVec2(110, 0)))
+                {
+                    env.overrideWeather = true;
+                    env.weather = static_cast<std::uint32_t>(i);
+                    changed = true;
+                }
+                if (on)
+                    ImGui::PopStyleColor();
+            }
+            int index = static_cast<int>(env.weather);
+            if (ImGui::SliderInt("Type index", &index, 0, 31))
+            {
+                env.weather = static_cast<std::uint32_t>(index);
+                env.overrideWeather = true;
+                changed = true;
+            }
+            ImGui::TextDisabled("Names are a best guess: the index is what the game uses");
+            if (changed)
+                vice::SetEnvironment(env);
+        }
+
+        vice::ExportSettings& s = vice::Settings();
+        if (ImGui::CollapsingHeader("Lens / depth of field", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::Checkbox("Depth of field (in the export)", &s.depthOfField);
+            ImGui::Checkbox("Focus on the car in view", &s.focusOnCar);
+            if (s.focusOnCar)
+                ImGui::TextDisabled(p.focusMetersNow > 0 ? "Car at %.1f m" : "No car in view: %.1f m used", p.focusMetersNow > 0 ? p.focusMetersNow : s.focusMeters);
+            ImGui::SliderFloat("Focus (m)", &s.focusMeters, 0.5f, 200.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("f-stop", &s.fStop, 0.95f, 22.0f, "f/%.1f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("Blur strength", &s.blurScale, 0.1f, 4.0f, "%.2fx");
+            int bokeh = static_cast<int>(s.bokeh);
+            if (ImGui::Combo("Bokeh", &bokeh, kBokeh, static_cast<int>(std::size(kBokeh))))
+                s.bokeh = static_cast<vice::Bokeh>(bokeh);
+        }
+
+        if (ImGui::CollapsingHeader("Export", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::Combo("Format", &s.aspect, kAspects, static_cast<int>(std::size(kAspects)));
+            int fps = static_cast<int>(s.fps);
+            if (ImGui::SliderInt("Frame rate", &fps, 24, 60))
+                s.fps = static_cast<std::uint32_t>(fps);
+            int samples = static_cast<int>(s.samples);
+            if (ImGui::SliderInt("Samples per frame", &samples, 1, 64))
+                s.samples = static_cast<std::uint32_t>(samples);
+            ImGui::SliderFloat("Shutter (deg)", &s.shutterDegrees, 0.0f, 360.0f, "%.0f");
+            int settle = static_cast<int>(s.settlePresents);
+            if (ImGui::SliderInt("Settle frames", &settle, 2, 10))
+                s.settlePresents = static_cast<std::uint32_t>(settle);
+            int mbps = static_cast<int>(s.bitrateMbps);
+            if (ImGui::SliderInt("Bitrate (Mbit/s)", &mbps, 10, 200))
+                s.bitrateMbps = static_cast<std::uint32_t>(mbps);
+            ImGui::Checkbox("Only between In and Out", &s.inOut);
+            ImGui::TextDisabled("Higher settle frames if the export shows smears");
+            if (!p.clipOpen)
+                ImGui::TextDisabled("Open a clip to export it");
+            else if (ImGui::Button("Export video (motion blur)", ImVec2(-1, 0)))
+                vice::StartExport();
+            const vice::ExportStatus st = vice::GetExportStatus();
+            if (!st.message.empty())
+                ImGui::TextWrapped("%s", st.message.c_str());
+        }
+        ImGui::End();
+    }
+
+    void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view, resource_view)
+    {
+        vice::OnPresent([runtime](std::vector<std::uint8_t>& bgra, std::uint32_t& w, std::uint32_t& h) {
+            runtime->get_screenshot_width_and_height(&w, &h);
+            if (!w || !h)
+                return false;
+            const resource_desc desc = runtime->get_device()->get_resource_desc(runtime->get_current_back_buffer());
+            const format f = format_to_default_typed(desc.texture.format);
+            const bool rgba = f == format::r8g8b8a8_unorm || f == format::r8g8b8x8_unorm;
+            const bool bgraFmt = f == format::b8g8r8a8_unorm || f == format::b8g8r8x8_unorm;
+            const bool rgb10 = f == format::r10g10b10a2_unorm;
+            if (!rgba && !bgraFmt && !rgb10)
+                return false;
+            bgra.resize(static_cast<std::size_t>(w) * h * 4);
+            if (!runtime->capture_screenshot(bgra.data()))
+                return false;
+            if (rgba)
+                for (std::size_t i = 0; i < bgra.size(); i += 4)
+                    std::swap(bgra[i], bgra[i + 2]);
+            else if (rgb10)
+                for (std::size_t i = 0; i < bgra.size(); i += 4)
+                {
+                    std::uint32_t v;
+                    std::memcpy(&v, &bgra[i], 4);
+                    bgra[i + 2] = static_cast<std::uint8_t>((v & 0x3FF) >> 2);
+                    bgra[i + 1] = static_cast<std::uint8_t>(((v >> 10) & 0x3FF) >> 2);
+                    bgra[i + 0] = static_cast<std::uint8_t>(((v >> 20) & 0x3FF) >> 2);
+                    bgra[i + 3] = 255;
+                }
+            return true;
+        });
+    }
+
+    void OnOverlay(effect_runtime* runtime)
+    {
+        DrawPanel(runtime);
+    }
+}
+
+namespace vice::ui
+{
+    // Called from the recorder's thread until it returns true.
+    bool TryRegister()
+    {
+        static bool done = false;
+        if (done)
+            return true;
+        if (!reshade::register_addon(reinterpret_cast<HMODULE>(&__ImageBase)))
+            return false;
+        reshade::register_event<reshade::addon_event::reshade_finish_effects>(&OnFinishEffects);
+        reshade::register_event<reshade::addon_event::reshade_overlay>(&OnOverlay);
+        done = true;
+        log::Line("ReShade: Vice Editor's panel is in (F6), and the export captures through ReShade");
+        return true;
+    }
+}
+
+// Shown in ReShade's add-on list.
+extern "C" __declspec(dllexport) const char* NAME = "Vice Editor";
+extern "C" __declspec(dllexport) const char* DESCRIPTION = "GTA VI replay recorder, world, lens and export panel (F6).";

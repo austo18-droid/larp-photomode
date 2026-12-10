@@ -13,8 +13,10 @@
 // GPL-3.0, like Redemption Editor, whose camera track and editor bridge it
 // links unchanged.
 
+#include "encoder.h"
 #include "game.h"
 #include "log.h"
+#include "vice_api.h"
 
 #include "camera_marker_shake.h"
 #include "camera_track.h"
@@ -38,6 +40,11 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+namespace vice::ui
+{
+    bool TryRegister();
+}
 
 namespace
 {
@@ -115,6 +122,32 @@ namespace
     std::uint32_t g_clipLoadSequence = 0;
     std::uint64_t g_clipListSequence = 0;
     std::vector<ed::ClipInfo> g_clipList;
+    std::uint64_t g_inMs = 0, g_outMs = 0;
+    vice::Environment g_env;
+    vice::ExportSettings g_exportSettings;
+
+    // --- Export: one output frame is `samples` pictures, each at its own time
+    // in the shutter and its own point on the lens, averaged in linear light.
+    struct ExportJob
+    {
+        bool running = false;
+        vice::ExportSettings s;
+        std::uint64_t startMs = 0, endMs = 0;
+        std::uint32_t frames = 0, frame = 0, sample = 0;
+        std::uint32_t generation = 0;  // the sample the worker is asked to show
+        std::uint32_t applied = ~0u;   // the sample the worker showed
+        std::uint32_t waited = 0;      // presents since it was shown
+        double sampleMs = 0.0;
+        float lensX = 0.0f, lensY = 0.0f; // metres on the lens, camera right and up
+        float focus = 10.0f;
+        std::uint32_t x0 = 0, y0 = 0, w = 0, h = 0, srcW = 0, srcH = 0;
+        std::vector<float> sum;
+        std::vector<std::uint8_t> out;
+        std::unique_ptr<vice::encoder::Writer> writer;
+        std::wstring path;
+    };
+    ExportJob g_export;
+    std::string g_exportMessage;
 
     // What the camera hook writes this frame (playback or free camera), under
     // its own lock: the game's thread never waits for a sample being taken.
@@ -496,8 +529,31 @@ namespace
             const Matrix m = other != later.end() ? Blend(s.matrix, other->second->matrix, u) : s.matrix;
             vice::game::WriteMatrix(static_cast<std::uintptr_t>(s.entity), m);
         }
-        vice::game::WriteClock(a.clock);
-        vice::game::WriteWeather(a.weather);
+        if (!g_env.overrideClock)
+            vice::game::WriteClock(a.clock);
+        if (!g_env.overrideWeather)
+            vice::game::WriteWeather(a.weather);
+    }
+
+    // The World panel's settings, on the live game or the clip in playback.
+    void ApplyEnvironment()
+    {
+        if (g_env.overrideClock)
+        {
+            const float h = std::clamp(g_env.hours, 0.0f, 23.999f);
+            vice::game::Clock c;
+            c.hour = static_cast<int>(h);
+            c.minute = static_cast<int>((h - c.hour) * 60.0f);
+            c.second = static_cast<int>(((h - c.hour) * 60.0f - c.minute) * 60.0f);
+            vice::game::WriteClock(c);
+        }
+        if (g_env.overrideWeather)
+        {
+            vice::game::Weather w;
+            w.prev = w.next = g_env.weather;
+            w.interp = 0.0f;
+            vice::game::WriteWeather(w);
+        }
     }
 
     // --- Free camera (keyboard) ------------------------------------------------
@@ -809,6 +865,319 @@ namespace
         }
     }
 
+
+    // --- Export -------------------------------------------------------------------------
+
+    float Halton(std::uint32_t i, std::uint32_t b)
+    {
+        float f = 1.0f, r = 0.0f;
+        for (++i; i; i /= b)
+        {
+            f /= static_cast<float>(b);
+            r += f * static_cast<float>(i % b);
+        }
+        return r;
+    }
+
+    // A point on the lens, within the unit shape, for sample i.
+    void LensPoint(std::uint32_t i, vice::Bokeh bokeh, float& x, float& y)
+    {
+        const float u = Halton(i, 2), v = Halton(i, 3);
+        if (bokeh == vice::Bokeh::Hexagon || bokeh == vice::Bokeh::Octagon)
+        {
+            const int n = bokeh == vice::Bokeh::Hexagon ? 6 : 8;
+            const float k = std::floor(u * n);
+            const float uu = u * n - k;
+            const float a0 = k / n * 6.2831853f + 0.2617994f, a1 = (k + 1) / n * 6.2831853f + 0.2617994f;
+            const float r = std::sqrt(uu);
+            x = r * ((1.0f - v) * std::cos(a0) + v * std::cos(a1));
+            y = r * ((1.0f - v) * std::sin(a0) + v * std::sin(a1));
+            return;
+        }
+        const float r = std::sqrt(u), a = v * 6.2831853f;
+        x = r * std::cos(a);
+        y = r * std::sin(a);
+        if (bokeh == vice::Bokeh::Anamorphic)
+            x *= 0.5f; // a tall oval, as an anamorphic lens draws it
+    }
+
+    // Distance along the view to the car the camera looks at most directly, or 0.
+    float CarFocusAt(double t, const ed::CameraState& view)
+    {
+        if (!g_clip || g_clip->frames.empty())
+            return 0.0f;
+        const auto& frames = g_clip->frames;
+        auto it = std::upper_bound(frames.begin(), frames.end(), static_cast<std::uint32_t>(t),
+            [](std::uint32_t v, const Frame& f) { return v < f.timeMs; });
+        const Frame& f = frames[it == frames.begin() ? 0 : static_cast<std::size_t>(it - frames.begin()) - 1];
+        float rows[4][4];
+        float fov;
+        StateToRows(view, rows, fov);
+        float best = 0.0f, bestCos = std::cos(20.0f * 3.14159265f / 180.0f);
+        for (std::uint32_t i = 0; i < f.count; ++i)
+        {
+            const Sample& s = g_clip->samples[f.first + i];
+            if (s.kind != static_cast<std::uint8_t>(vice::game::Kind::Vehicle))
+                continue;
+            const float d[3] = {s.matrix.pos[0] - rows[3][0], s.matrix.pos[1] - rows[3][1], s.matrix.pos[2] - rows[3][2]};
+            const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (len < 0.3f || len > 500.0f)
+                continue;
+            const float c = (d[0] * rows[1][0] + d[1] * rows[1][1] + d[2] * rows[1][2]) / len;
+            if (c > bestCos)
+            {
+                bestCos = c;
+                best = len * c;
+            }
+        }
+        return best;
+    }
+
+    ed::CameraState CameraAt(double t)
+    {
+        ed::CameraState view{};
+        bool have = false;
+        if (g_trackEnabled && !g_track.Empty())
+            have = cam::EvaluateMarkers(g_track, static_cast<std::uint64_t>(t), MarkerScene(), view, nullptr, 0.0f, nullptr);
+        if (!have)
+            cam::EvaluateGame(g_gameCamera, static_cast<std::uint64_t>(t), view);
+        return view;
+    }
+
+    // The next sample's time and lens point.
+    void PlanSample()
+    {
+        ExportJob& j = g_export;
+        const double frameMs = 1000.0 / j.s.fps;
+        const double open = j.s.samples > 1 ? (j.sample + 0.5) / j.s.samples * (j.s.shutterDegrees / 360.0) : 0.0;
+        j.sampleMs = std::min(static_cast<double>(j.endMs), j.startMs + j.frame * frameMs + open * frameMs);
+        j.lensX = j.lensY = 0.0f;
+        if (j.s.depthOfField && j.s.samples > 1)
+        {
+            const ed::CameraState view = CameraAt(j.sampleMs);
+            float focus = j.s.focusMeters;
+            if (j.s.focusOnCar)
+            {
+                const float car = CarFocusAt(j.sampleMs, view);
+                if (car > 0.0f)
+                    focus = car;
+            }
+            j.focus = focus;
+            // A 24 mm tall sensor: focal length from the field of view; the aperture's radius.
+            const float fovRad = std::clamp(view.fov, 1.0f, 150.0f) * 3.14159265f / 180.0f;
+            const float focalMm = 12.0f / std::tan(fovRad * 0.5f);
+            const float radius = focalMm / (2.0f * std::max(0.5f, j.s.fStop)) / 1000.0f * j.s.blurScale;
+            float x, y;
+            LensPoint(j.sample, j.s.bokeh, x, y);
+            j.lensX = x * radius;
+            j.lensY = y * radius;
+        }
+        ++j.generation;
+        j.waited = 0;
+    }
+
+    // The camera of the sample: moved across the lens, still looking at the focus point.
+    void ApplyLens(float (&rows)[4][4])
+    {
+        const ExportJob& j = g_export;
+        if (j.lensX == 0.0f && j.lensY == 0.0f)
+            return;
+        float focus[3], pos[3], fwd[3], right[3], up[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            focus[i] = rows[3][i] + rows[1][i] * j.focus;
+            pos[i] = rows[3][i] + rows[0][i] * j.lensX + rows[2][i] * j.lensY;
+            fwd[i] = focus[i] - pos[i];
+        }
+        Normalise(fwd);
+        // right = forward x up, up = right x forward (x right, y forward, z up).
+        right[0] = fwd[1] * rows[2][2] - fwd[2] * rows[2][1];
+        right[1] = fwd[2] * rows[2][0] - fwd[0] * rows[2][2];
+        right[2] = fwd[0] * rows[2][1] - fwd[1] * rows[2][0];
+        Normalise(right);
+        up[0] = right[1] * fwd[2] - right[2] * fwd[1];
+        up[1] = right[2] * fwd[0] - right[0] * fwd[2];
+        up[2] = right[0] * fwd[1] - right[1] * fwd[0];
+        for (int i = 0; i < 3; ++i)
+        {
+            rows[0][i] = right[i];
+            rows[1][i] = fwd[i];
+            rows[2][i] = up[i];
+            rows[3][i] = pos[i];
+        }
+    }
+
+    void EndExport(const std::string& message)
+    {
+        ExportJob& j = g_export;
+        if (j.writer)
+            j.writer->Finish();
+        j.writer.reset();
+        j.running = false;
+        j.sum = {};
+        g_exportMessage = message;
+        g_paused = true;
+        vice::log::Line("export: " + message);
+    }
+
+    std::wstring VideoFolder()
+    {
+        PWSTR videos = nullptr;
+        std::wstring folder = vice::log::ModuleFolder() + L"Vice Editor\\Videos";
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &videos)) && videos)
+        {
+            folder = std::wstring(videos) + L"\\Vice Editor";
+            CoTaskMemFree(videos);
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+        return folder;
+    }
+
+    void BeginExport()
+    {
+        if (!g_playing || !g_clip)
+        {
+            g_exportMessage = "Open a clip first";
+            return;
+        }
+        ExportJob& j = g_export;
+        j = ExportJob{};
+        j.s = g_exportSettings;
+        j.s.samples = std::clamp<std::uint32_t>(j.s.samples, 1, 256);
+        j.s.fps = std::clamp<std::uint32_t>(j.s.fps, 1, 120);
+        j.startMs = 0;
+        j.endMs = g_clip->DurationMs();
+        if (j.s.inOut && g_outMs > g_inMs)
+        {
+            j.startMs = g_inMs;
+            j.endMs = std::min<std::uint64_t>(g_outMs, j.endMs);
+        }
+        j.frames = static_cast<std::uint32_t>((j.endMs - j.startMs) * j.s.fps / 1000) + 1;
+        SYSTEMTIME t{};
+        GetLocalTime(&t);
+        wchar_t stamp[40];
+        swprintf_s(stamp, L"%04d%02d%02d-%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        std::wstring base = Widen(g_clip->name.empty() ? std::string("buffer") : g_clip->name);
+        if (base.size() > 6 && base.substr(base.size() - 6) == L".vclip")
+            base.resize(base.size() - 6);
+        j.path = VideoFolder() + L"\\" + base + L"-" + stamp + L".mp4";
+        j.running = true;
+        g_paused = true;
+        g_freeCam = false;
+        PlanSample();
+        g_exportMessage = "Exporting...";
+        char text[160];
+        std::snprintf(text, sizeof(text), "export: %u frames at %u fps, %u samples, shutter %.0f, depth of field %s",
+            j.frames, j.s.fps, j.s.samples, j.s.shutterDegrees, j.s.depthOfField ? "on" : "off");
+        vice::log::Line(text);
+    }
+
+    // One captured picture of the current sample.
+    void TakeExportPicture(const std::vector<std::uint8_t>& bgra, std::uint32_t w, std::uint32_t h)
+    {
+        ExportJob& j = g_export;
+        if (!j.writer)
+        {
+            // The crop of the chosen format, centred; even sizes for the encoder.
+            static const float kAspect[] = {9.0f / 16.0f, 16.0f / 9.0f, 4.0f / 5.0f, 1.0f, 2.39f, 0.0f};
+            const float want = kAspect[std::clamp(j.s.aspect, 0, 5)];
+            const float have = static_cast<float>(w) / static_cast<float>(h);
+            std::uint32_t cw = w, ch = h;
+            if (want > 0.0f && want < have)
+                cw = static_cast<std::uint32_t>(h * want);
+            else if (want > 0.0f)
+                ch = static_cast<std::uint32_t>(w / want);
+            cw &= ~1u;
+            ch &= ~1u;
+            j.w = cw;
+            j.h = ch;
+            j.x0 = (w - cw) / 2;
+            j.y0 = (h - ch) / 2;
+            j.srcW = w;
+            j.srcH = h;
+            j.sum.assign(static_cast<std::size_t>(cw) * ch * 3, 0.0f);
+            j.out.resize(static_cast<std::size_t>(cw) * ch * 4);
+            std::string error;
+            j.writer = vice::encoder::Open(j.path, cw, ch, j.s.fps, j.s.bitrateMbps * 1'000'000u, error);
+            if (!j.writer)
+            {
+                EndExport("Could not start the video: " + error);
+                return;
+            }
+        }
+        if (w != j.srcW || h != j.srcH)
+        {
+            EndExport("The game's resolution changed during the export");
+            return;
+        }
+        static float lut[256];
+        static bool lutReady = false;
+        if (!lutReady)
+        {
+            for (int i = 0; i < 256; ++i)
+            {
+                const float c = i / 255.0f;
+                lut[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+            }
+            lutReady = true;
+        }
+        for (std::uint32_t y = 0; y < j.h; ++y)
+        {
+            const std::uint8_t* row = bgra.data() + (static_cast<std::size_t>(y + j.y0) * w + j.x0) * 4;
+            float* acc = j.sum.data() + static_cast<std::size_t>(y) * j.w * 3;
+            for (std::uint32_t x = 0; x < j.w; ++x, row += 4, acc += 3)
+            {
+                acc[0] += lut[row[0]];
+                acc[1] += lut[row[1]];
+                acc[2] += lut[row[2]];
+            }
+        }
+        if (++j.sample < j.s.samples)
+        {
+            PlanSample();
+            return;
+        }
+        // The frame: the average, back to sRGB.
+        const float n = static_cast<float>(j.s.samples);
+        static std::uint8_t enc[4097];
+        static bool encReady = false;
+        if (!encReady)
+        {
+            for (int i = 0; i <= 4096; ++i)
+            {
+                const float l = i / 4096.0f;
+                const float c = l <= 0.0031308f ? l * 12.92f : 1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f;
+                enc[i] = static_cast<std::uint8_t>(std::clamp(c, 0.0f, 1.0f) * 255.0f + 0.5f);
+            }
+            encReady = true;
+        }
+        const std::size_t px = static_cast<std::size_t>(j.w) * j.h;
+        for (std::size_t i = 0; i < px; ++i)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                const float l = std::clamp(j.sum[i * 3 + c] / n, 0.0f, 1.0f);
+                j.out[i * 4 + c] = enc[static_cast<int>(l * 4096.0f)];
+            }
+            j.out[i * 4 + 3] = 255;
+        }
+        std::fill(j.sum.begin(), j.sum.end(), 0.0f);
+        if (!j.writer->Write(j.out.data()))
+        {
+            EndExport("Writing the video failed");
+            return;
+        }
+        j.sample = 0;
+        if (++j.frame >= j.frames)
+        {
+            std::string done(j.path.begin(), j.path.end());
+            EndExport("Saved " + done);
+            return;
+        }
+        PlanSample();
+    }
+
     // --- Snapshot -------------------------------------------------------------------
 
     ed::Snapshot& Snap()
@@ -918,7 +1287,23 @@ namespace
                 g_buffer.pop_front();
         }
 
-        if (g_playing && g_clip)
+        ApplyEnvironment();
+        if (g_export.running && !g_playing)
+            EndExport("Playback stopped");
+        if (g_playing && g_clip && g_export.running)
+        {
+            // The export's sample: its time and its lens; no smoothing.
+            g_playheadMs = g_export.sampleMs;
+            ApplyWorld();
+            ApplyEnvironment();
+            const ed::CameraState view = CameraAt(g_playheadMs);
+            std::lock_guard<std::mutex> cl(g_camLock);
+            StateToRows(view, g_cameraRows, g_cameraFov);
+            ApplyLens(g_cameraRows);
+            g_cameraOverride = true;
+            g_export.applied = g_export.generation;
+        }
+        else if (g_playing && g_clip)
         {
             const double limit = static_cast<double>(g_clip->DurationMs());
             if (!g_paused)
@@ -931,6 +1316,7 @@ namespace
                 }
             }
             ApplyWorld();
+            ApplyEnvironment();
             ed::CameraState view{};
             bool have = false;
             if (g_freeCam)
@@ -982,9 +1368,174 @@ namespace
             const ULONGLONG now = GetTickCount64();
             const float dt = std::min(0.1f, static_cast<float>(now - last) / 1000.0f);
             last = now;
+            static ULONGLONG lastRegister = 0;
+            if (now - lastRegister > 1000)
+            {
+                lastRegister = now;
+                vice::ui::TryRegister();
+            }
             std::lock_guard<std::mutex> lock(g_lock);
             Tick(now, dt);
         }
+    }
+}
+
+
+namespace vice
+{
+    PanelState GetPanelState()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        PanelState p;
+        p.clipOpen = g_playing && g_clip;
+        if (g_clip)
+            p.clipName = g_clip->name;
+        p.playheadMs = static_cast<std::uint64_t>(g_playheadMs);
+        p.durationMs = PlaybackDurationMs();
+        p.inMs = g_inMs;
+        p.outMs = g_outMs;
+        p.paused = g_paused;
+        p.recording = g_manual;
+        p.bufferMs = g_buffer.empty() ? 0 : static_cast<std::uint32_t>(g_buffer.back().at - g_buffer.front().at);
+        if (p.clipOpen)
+            p.focusMetersNow = CarFocusAt(g_playheadMs, CameraAt(g_playheadMs));
+        for (const auto& c : g_clipList)
+            p.clips.emplace_back(c.name);
+        return p;
+    }
+
+    void OpenClip(const std::string& name)
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        ed::Command c{};
+        c.type = ed::CommandType::LoadClip;
+        strncpy_s(c.name, name.c_str(), _TRUNCATE);
+        Process(c, GetTickCount64());
+    }
+
+    void SaveBufferNow()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        SaveBuffer();
+    }
+
+    void ToggleRecording()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        ToggleManual(GetTickCount64());
+    }
+
+    void PlayPause()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (g_playing && !g_export.running)
+        {
+            g_paused = !g_paused;
+            if (!g_paused && g_playheadMs >= static_cast<double>(PlaybackDurationMs()))
+                g_playheadMs = 0.0;
+        }
+    }
+
+    void Seek(std::uint64_t ms)
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (g_playing && !g_export.running)
+        {
+            g_playheadMs = static_cast<double>(std::min(ms, PlaybackDurationMs()));
+            g_spring = {};
+        }
+    }
+
+    void SetInOut(bool in)
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        (in ? g_inMs : g_outMs) = static_cast<std::uint64_t>(g_playheadMs);
+    }
+
+    Environment GetEnvironment()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        Environment e = g_env;
+        vice::game::Clock c;
+        if (vice::game::ReadClock(c))
+            e.clockNow = c.hour + c.minute / 60.0f + c.second / 3600.0f;
+        vice::game::Weather w;
+        if (vice::game::ReadWeather(w))
+        {
+            e.weatherNow = w.prev;
+            e.weatherNext = w.next;
+        }
+        return e;
+    }
+
+    void SetEnvironment(const Environment& env)
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        g_env.overrideClock = env.overrideClock;
+        g_env.hours = env.hours;
+        g_env.overrideWeather = env.overrideWeather;
+        g_env.weather = env.weather;
+    }
+
+    ExportSettings& Settings() { return g_exportSettings; }
+
+    void StartExport()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        BeginExport();
+    }
+
+    void CancelExport()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (g_export.running)
+            EndExport("Cancelled (the video so far is kept)");
+    }
+
+    ExportStatus GetExportStatus()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        ExportStatus s;
+        s.running = g_export.running;
+        s.frame = g_export.frame;
+        s.frames = g_export.frames;
+        s.sample = g_export.sample;
+        s.samples = g_export.s.samples;
+        s.width = g_export.w;
+        s.height = g_export.h;
+        s.message = g_exportMessage;
+        return s;
+    }
+
+    bool ExportRunning()
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        return g_export.running;
+    }
+
+    void OnPresent(const std::function<bool(std::vector<std::uint8_t>&, std::uint32_t&, std::uint32_t&)>& grab)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_lock);
+            ExportJob& j = g_export;
+            if (!j.running || j.applied != j.generation)
+                return;
+            // The picture shows the sample once it went through the game's frames in flight.
+            if (++j.waited <= j.s.settlePresents)
+                return;
+        }
+        static std::vector<std::uint8_t> pixels;
+        std::uint32_t w = 0, h = 0;
+        const bool ok = grab(pixels, w, h);
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (!g_export.running)
+            return;
+        if (!ok)
+        {
+            EndExport("The picture could not be read (an HDR or 16-bit output?)");
+            return;
+        }
+        TakeExportPicture(pixels, w, h);
     }
 }
 

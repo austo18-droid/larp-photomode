@@ -1,7 +1,7 @@
 // Vice Recorder: the game (GTA VI 1.0.2.1 as Larp maps it).
 //
-// Addresses come from Menyoo's rvas.json (Larp\bin\menyooStuff\rvas.json),
-// read at start, with this build's values as the fallback. Every read of
+// The game build's addresses are built in (independent of Menyoo and of
+// Larp's own code: a Larp update changes neither). Every read of
 // game memory is guarded (SEH); writes touch only entity matrices, the
 // camera block, the clock, the weather and the pause byte.
 #pragma once

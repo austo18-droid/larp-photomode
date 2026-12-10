@@ -97,15 +97,14 @@ namespace vice::game
         {
             for (const auto& d : kDefaults)
                 g_rva[d.first] = d.second;
-            wchar_t exe[MAX_PATH] = {};
-            GetModuleFileNameW(nullptr, exe, MAX_PATH);
-            std::wstring dir(exe);
-            dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
-            const std::wstring path = dir + L"menyooStuff\\rvas.json";
+            // Standalone: this game build's addresses are built in. A file
+            // ViceRecorder.addresses.json beside the DLL ("name": "0x..." pairs,
+            // the same names) overrides them, for another game build.
+            const std::wstring path = log::ModuleFolder() + L"ViceRecorder.addresses.json";
             std::ifstream file(path, std::ios::binary);
             if (!file)
             {
-                log::Line("addresses: no rvas.json beside larp.exe; this build's built-in values");
+                log::Line("addresses: built in (game build 1.0.2.1)");
                 return;
             }
             std::stringstream ss;
@@ -135,7 +134,7 @@ namespace vice::game
                 at = valueEnd == std::string::npos ? at + 1 : valueEnd + 1;
             }
             g_source = path;
-            log::Line("addresses: " + std::to_string(taken) + " read from Menyoo's rvas.json");
+            log::Line("addresses: " + std::to_string(taken) + " read from ViceRecorder.addresses.json");
         }
 
         bool Matches(std::uintptr_t at, const unsigned char* bytes, std::size_t n)
