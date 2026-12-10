@@ -486,10 +486,18 @@ namespace
 
     void RestoreWorld()
     {
+        vice::game::ClearPoses();
+        vice::game::SetFocus(false, nullptr);
+        Sleep(50); // a frame for the game's thread to finish the last poses
         RefreshAlive(true);
         for (const auto& [entity, matrix] : g_restore)
-            if (StillThere(entity))
+        {
+            const bool alive = StillThere(entity);
+            vice::game::Unfreeze(static_cast<std::uintptr_t>(entity), alive);
+            if (alive)
                 vice::game::WriteMatrix(static_cast<std::uintptr_t>(entity), matrix);
+        }
+        vice::game::ForgetFrozen();
         g_restore.clear();
         g_restoreModel.clear();
     }
@@ -565,6 +573,8 @@ namespace
         later.reserve(b.count);
         for (std::uint32_t i = 0; i < b.count; ++i)
             later[g_clip->samples[b.first + i].entity] = &g_clip->samples[b.first + i];
+        std::vector<vice::game::Pose> poses;
+        poses.reserve(a.count);
         for (std::uint32_t i = 0; i < a.count; ++i)
         {
             const Sample& s = g_clip->samples[a.first + i];
@@ -574,8 +584,13 @@ namespace
                 continue; // props: many ride on vehicles (cargo); posed apart they fly off
             const auto other = later.find(s.entity);
             const Matrix m = other != later.end() ? Blend(s.matrix, other->second->matrix, u) : s.matrix;
-            vice::game::WriteMatrix(static_cast<std::uintptr_t>(s.entity), m, s.kind == static_cast<std::uint8_t>(vice::game::Kind::Vehicle));
+            vice::game::Pose p;
+            p.entity = static_cast<std::uintptr_t>(s.entity);
+            p.matrix = m;
+            p.drawn = s.kind == static_cast<std::uint8_t>(vice::game::Kind::Vehicle);
+            poses.push_back(p);
         }
+        vice::game::SetPoses(std::move(poses));
         if (!g_env.overrideClock)
             vice::game::WriteClock(a.clock);
         if (!g_env.overrideWeather)
@@ -1462,6 +1477,8 @@ namespace
             ApplyWorld();
             ApplyEnvironment();
             const ed::CameraState view = CameraAt(g_playheadMs);
+            const float focus[3] = {view.position.x, view.position.y, view.position.z};
+            vice::game::SetFocus(true, focus);
             std::lock_guard<std::mutex> cl(g_camLock);
             StateToRows(view, g_cameraRows, g_cameraFov);
             ApplyLens(g_cameraRows);
@@ -1496,6 +1513,8 @@ namespace
                 have = cam::EvaluateGame(g_gameCamera, static_cast<std::uint64_t>(g_playheadMs), view);
             if (have)
             {
+                const float focus[3] = {view.position.x, view.position.y, view.position.z};
+                vice::game::SetFocus(true, focus);
                 std::lock_guard<std::mutex> cl(g_camLock);
                 StateToRows(view, g_cameraRows, g_cameraFov);
                 g_cameraOverride = true;

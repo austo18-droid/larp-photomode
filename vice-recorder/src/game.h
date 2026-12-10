@@ -36,6 +36,23 @@ namespace vice::game
         float interp = 0.0f;
     };
 
+    struct Pose
+    {
+        std::uintptr_t entity = 0;
+        Matrix matrix{};
+        bool drawn = false;  // the draw handler's matrices too
+        bool freeze = true;  // physics frozen while posed
+    };
+    // The entities to pose, applied on the game's thread once a frame (frozen
+    // the first time); ClearPoses stops it. Unfreeze gives one back (alive: it
+    // still exists, so the game's unfreeze is called).
+    void SetPoses(std::vector<Pose> poses);
+    void ClearPoses();
+    void Unfreeze(std::uintptr_t entity, bool alive);
+    void ForgetFrozen();
+    // Detail streams in around pos (the shown camera) while on.
+    void SetFocus(bool on, const float* pos);
+
     bool Install();             // finds the game (waits for Larp to map it) and places the camera hook
     std::uintptr_t Base();
     std::uintptr_t Address(const char* name); // base + the named RVA (0 if unknown)

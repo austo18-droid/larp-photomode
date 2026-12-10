@@ -33,7 +33,8 @@ namespace vice::game
             {"pool_flags", 0x28},         {"entity_model_info_off", 0x20}, {"model_info_hash64_off", 0x60},
             {"ped_right_vec", 0x40},      {"clock_hour", 0x10},       {"clock_minute", 0x14},
             {"clock_second", 0x18},       {"weather_prev_type", 0x310}, {"weather_next_type", 0x314},
-            {"weather_interp", 0x318},
+            {"weather_interp", 0x318},    {"map_focus_pos", 0xAB56F50}, {"map_focus_priority", 0xAB56F70},
+            {"phys_freeze", 0x2FF4790},   {"phys_unfreeze", 0x2FF4850},
         };
 
         // The camera update's callee (see apps/larp-photo-mod/src/game.rs).
@@ -59,6 +60,13 @@ namespace vice::game
         float g_overrideFov = 0.0f;
         std::atomic<ULONGLONG> g_overrideAt{0};
         std::atomic<std::uint64_t> g_frameCalls{0};
+        // Poses for the game's thread: applied once a frame there, the entities frozen.
+        std::mutex g_poseLock;
+        std::vector<Pose> g_poses;
+        std::set<std::uintptr_t> g_frozen;
+        // The streaming focus (detail loads around it) while we own the camera.
+        std::atomic<bool> g_focusOn{false};
+        float g_focusPos[3] = {};
         // The game's camera frame copy (dst, src): every snapshot of the live
         // frame (the renderer's included) goes through it; ours goes into the
         // copies of the frames the getter hands out.
@@ -294,9 +302,14 @@ namespace vice::game
 
         std::atomic<std::uint64_t> g_cameraCalls{0};
 
+        void ApplyPoses();
+        void ApplyFocus();
+
         void CameraAfter()
         {
             g_cameraCalls.fetch_add(1, std::memory_order_relaxed);
+            ApplyPoses();
+            ApplyFocus();
             const std::uintptr_t mat = g_base + R("cam_mat_base");
             const std::uintptr_t fovAt = g_base + R("cam_fov_deg");
             CameraFn fn;
@@ -409,6 +422,97 @@ namespace vice::game
     }
 
     std::uint64_t CopiesPatched() { return g_copiesPatched.load(); }
+
+    namespace
+    {
+        using FreezeFn = void (*)(std::uintptr_t);
+
+        void CallFreeze(const char* name, std::uintptr_t entity)
+        {
+            const std::uintptr_t f = R(name);
+            if (!g_base || !f || entity < 0x10000)
+                return;
+            __try
+            {
+                reinterpret_cast<FreezeFn>(g_base + f)(entity);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+            }
+        }
+
+        void ApplyPoses()
+        {
+            std::lock_guard<std::mutex> lock(g_poseLock);
+            for (const Pose& p : g_poses)
+            {
+                if (p.freeze && !g_frozen.count(p.entity))
+                {
+                    CallFreeze("phys_freeze", p.entity);
+                    g_frozen.insert(p.entity);
+                }
+                WriteMatrix(p.entity, p.matrix, p.drawn);
+            }
+        }
+
+        void ApplyFocus()
+        {
+            if (!g_base || !g_focusOn.load())
+                return;
+            float pos[4], vel[4] = {};
+            {
+                std::lock_guard<std::mutex> lock(g_poseLock);
+                pos[0] = g_focusPos[0];
+                pos[1] = g_focusPos[1];
+                pos[2] = g_focusPos[2];
+                pos[3] = 0.0f;
+            }
+            Write(g_base + R("map_focus_pos"), pos);
+            Write(g_base + R("map_focus_pos") + 0x10, vel);
+            const std::uint32_t on = 1;
+            Write(g_base + R("map_focus_priority"), on);
+        }
+    }
+
+    void SetPoses(std::vector<Pose> poses)
+    {
+        std::lock_guard<std::mutex> lock(g_poseLock);
+        g_poses = std::move(poses);
+    }
+
+    void ClearPoses()
+    {
+        std::lock_guard<std::mutex> lock(g_poseLock);
+        g_poses.clear();
+    }
+
+    void Unfreeze(std::uintptr_t entity, bool alive)
+    {
+        std::lock_guard<std::mutex> lock(g_poseLock);
+        if (g_frozen.erase(entity) && alive)
+            CallFreeze("phys_unfreeze", entity);
+    }
+
+    void ForgetFrozen()
+    {
+        std::lock_guard<std::mutex> lock(g_poseLock);
+        g_frozen.clear();
+    }
+
+    void SetFocus(bool on, const float* pos)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_poseLock);
+            if (pos)
+                std::memcpy(g_focusPos, pos, sizeof(g_focusPos));
+        }
+        const bool was = g_focusOn.exchange(on);
+        if (was && !on && g_base)
+        {
+            const std::uint32_t off = 0;
+            Write(g_base + R("map_focus_priority"), off);
+        }
+    }
 
     bool Install()
     {
