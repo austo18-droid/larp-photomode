@@ -31,7 +31,7 @@ namespace
 {
     using namespace reshade::api;
 
-    std::atomic<bool> g_shown{true};
+    std::atomic<bool> g_shown{false}; // F6: the panel, which then has the mouse
 
     // The weathers by name: the game keys its types by the joaat hash of the
     // name, so each button looks its type up (spellings tried in turn).
@@ -418,9 +418,30 @@ namespace
         ImGui::End();
     }
 
+    // While the panel is open it has the mouse (as the editor does): the game's
+    // input blocked, ImGui's cursor drawn; F6 gives it back.
+    void TakeMouse(effect_runtime* runtime)
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        static bool was = false;
+        static bool previousCursor = false;
+        const bool want = g_shown.load();
+        if (want && !was)
+            previousCursor = io.MouseDrawCursor;
+        if (!want && was)
+            io.MouseDrawCursor = previousCursor;
+        was = want;
+        if (want)
+        {
+            io.MouseDrawCursor = true;
+            runtime->block_input_next_frame();
+        }
+    }
+
     void OnOverlay(effect_runtime* runtime)
     {
         ReadKeys(runtime);
+        TakeMouse(runtime);
         DrawIndicator();
         DrawPanel(runtime);
     }

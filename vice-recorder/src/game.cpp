@@ -14,6 +14,13 @@
 #include <vector>
 
 extern "C" std::uintptr_t g_viceCameraOriginal = 0;
+
+namespace vice::game::detail
+{
+    void ApplyPoses();
+    void ApplyFocus();
+    void CallFreeze(const char* name, std::uintptr_t entity);
+}
 extern "C" void ViceCameraHook();
 
 namespace vice::game
@@ -302,14 +309,11 @@ namespace vice::game
 
         std::atomic<std::uint64_t> g_cameraCalls{0};
 
-        void ApplyPoses();
-        void ApplyFocus();
-
         void CameraAfter()
         {
             g_cameraCalls.fetch_add(1, std::memory_order_relaxed);
-            ApplyPoses();
-            ApplyFocus();
+            detail::ApplyPoses();
+            detail::ApplyFocus();
             const std::uintptr_t mat = g_base + R("cam_mat_base");
             const std::uintptr_t fovAt = g_base + R("cam_fov_deg");
             CameraFn fn;
@@ -423,7 +427,7 @@ namespace vice::game
 
     std::uint64_t CopiesPatched() { return g_copiesPatched.load(); }
 
-    namespace
+    namespace detail
     {
         using FreezeFn = void (*)(std::uintptr_t);
 
@@ -490,7 +494,7 @@ namespace vice::game
     {
         std::lock_guard<std::mutex> lock(g_poseLock);
         if (g_frozen.erase(entity) && alive)
-            CallFreeze("phys_unfreeze", entity);
+            detail::CallFreeze("phys_unfreeze", entity);
     }
 
     void ForgetFrozen()
