@@ -110,9 +110,12 @@ pub unsafe fn detour(target: usize, entry: &[u8], rip: &[usize], hook: usize) ->
     }
     unsafe {
         let here = std::slice::from_raw_parts(target as *const u8, entry.len());
-        if here != entry {
+        // Another add-on's jump already there (Vice Recorder): ours goes first, then to theirs.
+        let chained = here[0] == 0xE9;
+        if !chained && here != entry {
             return None;
         }
+        let first_bytes: [u8; 8] = here[..8].try_into().ok()?;
         let page = alloc_near(target, 0x1000)?;
         // relay: jmp [rip+0]; dq hook
         let relay = page;
@@ -121,22 +124,29 @@ pub unsafe fn detour(target: usize, entry: &[u8], rip: &[usize], hook: usize) ->
         code.resize(16, 0xCC);
         // the displaced instructions, then a jump back past them
         let copy = page + 16;
-        let mut moved = entry.to_vec();
-        for &at in rip {
-            let old = i32::from_le_bytes(moved[at..at + 4].try_into().ok()?);
-            let new = i32::try_from(old as i64 + target as i64 - copy as i64).ok()?;
-            moved[at..at + 4].copy_from_slice(&new.to_le_bytes());
+        if chained {
+            let rel = i32::from_le_bytes(first_bytes[1..5].try_into().ok()?);
+            let theirs = (target as i64 + 5 + rel as i64) as u64;
+            code.extend([0xFF, 0x25, 0, 0, 0, 0]);
+            code.extend(theirs.to_le_bytes());
+        } else {
+            let mut moved = entry.to_vec();
+            for &at in rip {
+                let old = i32::from_le_bytes(moved[at..at + 4].try_into().ok()?);
+                let new = i32::try_from(old as i64 + target as i64 - copy as i64).ok()?;
+                moved[at..at + 4].copy_from_slice(&new.to_le_bytes());
+            }
+            code.extend(&moved);
+            code.extend([0xFF, 0x25, 0, 0, 0, 0]);
+            code.extend(((target + entry.len()) as u64).to_le_bytes());
         }
-        code.extend(&moved);
-        code.extend([0xFF, 0x25, 0, 0, 0, 0]);
-        code.extend(((target + entry.len()) as u64).to_le_bytes());
         std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
 
         let rel = i32::try_from(relay as i64 - (target as i64 + 5)).ok()?;
         let mut first = [0u8; 8];
         first[0] = 0xE9;
         first[1..5].copy_from_slice(&rel.to_le_bytes());
-        first[5..8].copy_from_slice(&entry[5..8]);
+        first[5..8].copy_from_slice(&first_bytes[5..8]);
         let mut old = PAGE_PROTECTION_FLAGS(0);
         VirtualProtect(target as *const c_void, 8, PAGE_EXECUTE_READWRITE, &mut old).ok()?;
         (*(target as *const AtomicU64)).store(u64::from_le_bytes(first), Ordering::SeqCst);

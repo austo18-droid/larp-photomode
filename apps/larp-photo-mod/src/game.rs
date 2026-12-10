@@ -96,7 +96,7 @@ fn find() -> Option<usize> {
         }
         let base = m.BaseAddress as usize;
         if base == m.AllocationBase as usize
-            && matches(base + CALLEE_RVA, &CALLEE_ENTRY)
+            && (matches(base + CALLEE_RVA, &CALLEE_ENTRY) || matches(base + CALLEE_RVA, &[0xE9]))
             && matches(base + UPDATE_RVA, &UPDATE_ENTRY)
         {
             return Some(base);
