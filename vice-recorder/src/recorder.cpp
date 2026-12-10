@@ -1300,6 +1300,37 @@ namespace
         }
         f4 = f4Now;
 
+        // The playback bar's keys (Redemption's defaults), with the editor
+        // closed: the open editor sends its own commands for them.
+        {
+            struct Edge { int vk; bool was; };
+            static Edge edges[] = {{'K', false}, {VK_OEM_COMMA, false}, {VK_OEM_PERIOD, false}, {VK_OEM_4, false},
+                {VK_OEM_6, false}, {VK_F11, false}, {VK_F7, false}};
+            for (Edge& e : edges)
+            {
+                const bool down = Down(e.vk);
+                const bool pressed = down && !e.was;
+                e.was = down;
+                if (!pressed || !g_playing || g_editorOpen)
+                    continue;
+                ed::Command k{};
+                switch (e.vk)
+                {
+                case 'K': k.type = ed::CommandType::PlayPause; break;
+                case VK_OEM_COMMA: k.type = ed::CommandType::StepFrame; k.direction = -1; break;
+                case VK_OEM_PERIOD: k.type = ed::CommandType::StepFrame; k.direction = 1; break;
+                case VK_OEM_4:
+                case VK_OEM_6:
+                    k.type = ed::CommandType::SetPlaybackSpeed;
+                    k.enabled = e.vk == VK_OEM_4 ? (g_speedIndex ? g_speedIndex - 1 : 0) : g_speedIndex + 1;
+                    break;
+                case VK_F11: k.type = ed::CommandType::ToggleFreeCam; break;
+                case VK_F7: k.type = ed::CommandType::Stop; break;
+                }
+                Process(k, now);
+            }
+        }
+
         ed::Command command{};
         int handled = 0;
         while (handled++ < 64 && ed::TryPopCommand(command))

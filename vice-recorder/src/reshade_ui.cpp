@@ -13,6 +13,7 @@
 
 #include "log.h"
 #include "vice_api.h"
+#include "probe.h"
 
 #include <Windows.h>
 
@@ -58,16 +59,25 @@ namespace
     // GetAsyncKeyState, so the recorder's keys are read here, once a frame.
     void ReadKeys(effect_runtime* runtime)
     {
-        if (runtime->is_key_pressed(VK_F6))
+        // A tap shorter than a frame can slip past ReShade's per-frame state;
+        // the key's async state is looked at too (it works with the menu closed).
+        static bool f6Was = false, f4Was = false;
+        const bool f6Async = (GetAsyncKeyState(VK_F6) & 0x8000) != 0, f4Async = (GetAsyncKeyState(VK_F4) & 0x8000) != 0;
+        const bool f6 = runtime->is_key_pressed(VK_F6) || (f6Async && !f6Was && !runtime->is_key_down(VK_F6));
+        const bool f4 = runtime->is_key_pressed(VK_F4) || (f4Async && !f4Was && !runtime->is_key_down(VK_F4));
+        f6Was = f6Async || runtime->is_key_down(VK_F6);
+        f4Was = f4Async || runtime->is_key_down(VK_F4);
+        if (f6)
             g_shown = !g_shown;
-        if (runtime->is_key_pressed(VK_F4))
+        if (f4)
         {
             if (runtime->is_key_down(VK_SHIFT))
                 vice::SaveBufferNow();
             else
                 vice::ToggleRecording();
         }
-        const int keys[] = {'W', 'A', 'S', 'D', 'Q', 'E', 'R', 'F', VK_SHIFT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN};
+        const int keys[] = {'W', 'A', 'S', 'D', 'Q', 'E', 'R', 'F', 'K', VK_SHIFT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN,
+            VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_4, VK_OEM_6, VK_F11, VK_F7};
         for (int k : keys)
             vice::SetKeyDown(k, runtime->is_key_down(k));
     }
@@ -133,7 +143,7 @@ namespace
                 int at = static_cast<int>(p.playheadMs);
                 if (ImGui::SliderInt("##playhead", &at, 0, static_cast<int>(p.durationMs), ""))
                     vice::Seek(static_cast<std::uint64_t>(at));
-                ImGui::TextDisabled("F1: the timeline, camera markers, blends and shakes");
+                ImGui::TextDisabled("F2: the editor (timeline, camera markers, blends, shakes)");
             }
         }
 
@@ -193,6 +203,10 @@ namespace
             bool hold = p.holdWorld;
             if (ImGui::Checkbox("Hold the world in playback", &hold))
                 vice::SetHoldWorld(hold);
+            if (vice::probe::Running())
+                ImGui::TextDisabled("Probing... (results in ViceRecorder.log)");
+            else if (ImGui::Button("Probe camera and nearest car (3 s)"))
+                vice::probe::Start(3000);
         }
 
         vice::ExportSettings& s = vice::Settings();

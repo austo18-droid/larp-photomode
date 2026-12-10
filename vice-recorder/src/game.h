@@ -37,6 +37,7 @@ namespace vice::game
 
     bool Install();             // finds the game (waits for Larp to map it) and places the camera hook
     std::uintptr_t Base();
+    std::uintptr_t Address(const char* name); // base + the named RVA (0 if unknown)
     const std::wstring& AddressSource();
 
     // Called on the game's thread once a frame, after the game computed its

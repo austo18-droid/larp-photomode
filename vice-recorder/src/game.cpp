@@ -303,6 +303,7 @@ namespace vice::game
     }
 
     std::uintptr_t Base() { return g_base; }
+    std::uintptr_t Address(const char* name) { const auto r = R(name); return g_base && r ? g_base + r : 0; }
     const std::wstring& AddressSource() { return g_source; }
 
     void SetCameraCallback(CameraFn fn)
