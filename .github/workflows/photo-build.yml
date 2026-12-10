@@ -1,7 +1,7 @@
 name: Photo mode build
 
-# Builds larp.exe with photo mode on every push to the photo-mode branch
-# (or by hand from the Actions tab) and keeps it as a downloadable artifact.
+# Builds the photo mode add-on (LarpPhoto.dll, for Larp's mods folder) on
+# every push to the photo-mode branch, or by hand from the Actions tab.
 on:
   push:
     branches: [photo-mode]
@@ -24,15 +24,20 @@ jobs:
       - name: Photo mode tests
         run: cargo test -p larp-photo
 
-      - name: Build larp (release)
-        run: cargo build --release -p larp
+      - name: Build the add-on (release)
+        run: cargo build --release -p larp-photo-mod
 
-      - name: Keep larp.exe
+      - name: Lay out the mods folder
+        shell: bash
+        run: |
+          mkdir -p out/mods
+          cp target/release/LarpPhoto.dll out/mods/
+          cp target/release/LarpPhoto.pdb out/ 2>/dev/null || true
+
+      - name: Keep LarpPhoto.dll
         uses: actions/upload-artifact@v4
         with:
-          name: larp-photo-mode-${{ github.sha }}
-          path: |
-            target/release/larp.exe
-            target/release/larp.pdb
+          name: LarpPhoto-${{ github.sha }}
+          path: out/
           if-no-files-found: error
           retention-days: 30

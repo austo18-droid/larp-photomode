@@ -219,7 +219,6 @@ dependencies = [
  "larp-hle",
  "larp-loader",
  "larp-pe",
- "larp-photo",
  "larp-shader",
  "larp-tracy",
  "memchr",
@@ -266,7 +265,6 @@ dependencies = [
  "cc",
  "larp-core",
  "larp-formats",
- "larp-photo",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
@@ -287,7 +285,6 @@ dependencies = [
  "larp-gpu",
  "larp-loader",
  "larp-pe",
- "larp-photo",
  "larp-tracy",
  "opus-pure",
  "tracing",
@@ -322,6 +319,15 @@ dependencies = [
 [[package]]
 name = "larp-photo"
 version = "0.1.0"
+
+[[package]]
+name = "larp-photo-mod"
+version = "0.1.0"
+dependencies = [
+ "larp-photo",
+ "windows",
+ "zlib-rs",
+]
 
 [[package]]
 name = "larp-pipeline"

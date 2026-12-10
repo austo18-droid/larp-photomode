@@ -87,7 +87,6 @@ mod formatviews;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
-mod photo;
 mod host;
 pub mod nvapi;
 mod indirect;

@@ -623,7 +623,7 @@ impl Photo {
                     Item::Samples => format!("Samples      < {} >", s.samples),
                     Item::Settle => format!("Settle frames < {} >", s.settle),
                     Item::Freeze => format!("Freeze world  {}", onoff(s.freeze)),
-                    Item::HideHud => format!("Hide HUD      {}", onoff(s.hide_hud)),
+                    Item::HideHud => format!("Hide HUD      {} (not yet)", onoff(s.hide_hud)),
                     Item::Render => "Render".to_string(),
                     Item::Exit => "Exit photo mode".to_string(),
                 };

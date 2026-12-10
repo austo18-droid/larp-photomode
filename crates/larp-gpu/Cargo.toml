@@ -12,7 +12,6 @@ blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 larp-core.workspace = true
-larp-photo.workspace = true
 larp-tracy.workspace = true
 anyhow.workspace = true
 larp-formats.workspace = true

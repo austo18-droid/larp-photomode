@@ -6594,21 +6594,6 @@ impl State {
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
-    /// Photo mode with the interface hidden (`larp_photo`): whether this
-    /// draw is the title's interface composite, left out.
-    fn photo_hides(&self) -> bool {
-        if self.depth != 0 {
-            return false;
-        }
-        let &[target] = self.targets.as_slice() else {
-            return false;
-        };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
-        !p.compute && !p.mesh && crate::hudless::is_interface_composite(target as This, p)
-    }
-
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6618,9 +6603,6 @@ impl State {
         first_instance: u32,
     ) {
         if self.masked_out() {
-            return;
-        }
-        if vertices == 3 && instances == 1 && larp_photo::hides_hud() && self.photo_hides() {
             return;
         }
         #[cfg(feature = "diagnostics")]

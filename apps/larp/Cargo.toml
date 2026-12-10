@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 larp-core.workspace = true
-larp-photo.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
 larp-hle.workspace = true

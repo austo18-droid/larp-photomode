@@ -17293,30 +17293,12 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        // Photo mode (`larp_photo`): once a present, whether this frame is one
-        // of a still's samples; while it is on the title's interface
-        // composite into this texture can be left out (`crate::hudless`),
-        // and frame generation steps aside.
-        let photo = larp_photo::with(|p| {
-            p.output = (width, height);
-            p.presented()
-        });
-        let photo_on = photo != larp_photo::Present::Off;
-        crate::photo::panel();
-        if photo_on {
-            crate::hudless::note_shown(&shown.texture);
-        }
-        let photo_sample = match photo {
-            larp_photo::Present::Capture { sample } => Some(sample),
-            _ => None,
-        };
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || photo_sample.is_some();
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && !photo_on
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
@@ -17392,19 +17374,6 @@ impl Host {
                     }
                 })
                 .flatten();
-            // A sample of a photo-mode still: read from the picture as it
-            // is shown, before any panel of ours is drawn over it.
-            let photo_capture = photo_sample
-                .and_then(|_| {
-                    if drawn {
-                        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        }
-                        crate::capture::read_back(&self.device, list, &back)
-                    } else {
-                        crate::capture::read_back(&self.device, list, texture)
-                    }
-                });
             let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
@@ -17446,9 +17415,6 @@ impl Host {
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
-            }
-            if let (Some(sample), Some((buffer, footprint))) = (photo_sample, photo_capture) {
-                crate::photo::sample_read_back(sample, &buffer, &footprint);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
