@@ -123,6 +123,16 @@ namespace
     std::uint64_t g_clipListSequence = 0;
     std::vector<ed::ClipInfo> g_clipList;
     std::uint64_t g_inMs = 0, g_outMs = 0;
+    std::string g_toast;
+    bool g_toastGood = true;
+    ULONGLONG g_toastAt = 0;
+
+    void Toast(const std::string& text, bool good)
+    {
+        g_toast = text;
+        g_toastGood = good;
+        g_toastAt = GetTickCount64();
+    }
     vice::Environment g_env;
     vice::ExportSettings g_exportSettings;
 
@@ -634,6 +644,7 @@ namespace
         if (!clip)
         {
             g_status = "Nothing recorded yet";
+            Toast("Nothing recorded yet", false);
             return;
         }
         if (SaveClip(*clip, nullptr))
@@ -642,11 +653,15 @@ namespace
             g_savedClipMs = static_cast<std::uint32_t>(clip->DurationMs());
             ++g_savedClipSequence;
             g_status = "Saved " + clip->name;
+            Toast("Clip saved: " + clip->name, true);
             vice::log::Line("clip saved: " + clip->name);
             RefreshClipList();
         }
         else
+        {
             g_status = "The clip could not be saved";
+            Toast("The clip could not be saved", false);
+        }
     }
 
     void ToggleManual(ULONGLONG now)
@@ -656,6 +671,7 @@ namespace
             g_manual = true;
             g_manualStart = now;
             g_status = "Recording (F4 to save)";
+            Toast("Recording started (F4 to stop and save)", true);
             return;
         }
         g_manual = false;
@@ -666,9 +682,12 @@ namespace
             g_savedClipMs = static_cast<std::uint32_t>(clip->DurationMs());
             ++g_savedClipSequence;
             g_status = "Saved " + clip->name;
+            Toast("Recording saved: " + clip->name, true);
             vice::log::Line("clip saved: " + clip->name);
             RefreshClipList();
         }
+        else
+            Toast(clip ? "The recording could not be saved" : "The recording was too short to save", false);
     }
 
     void Process(ed::Command& c, ULONGLONG now)
@@ -1016,6 +1035,7 @@ namespace
         j.running = false;
         j.sum = {};
         g_exportMessage = message;
+        Toast(message, message.rfind("Saved", 0) == 0);
         g_paused = true;
         vice::log::Line("export: " + message);
     }
@@ -1396,6 +1416,11 @@ namespace vice
         p.outMs = g_outMs;
         p.paused = g_paused;
         p.recording = g_manual;
+        p.recordingMs = g_manual ? static_cast<std::uint32_t>(GetTickCount64() - g_manualStart) : 0;
+        p.bufferOn = g_bufferEnabled && !g_playing;
+        p.toast = g_toast;
+        p.toastGood = g_toastGood;
+        p.toastAgeMs = g_toastAt ? static_cast<std::uint32_t>(GetTickCount64() - g_toastAt) : ~0u;
         p.bufferMs = g_buffer.empty() ? 0 : static_cast<std::uint32_t>(g_buffer.back().at - g_buffer.front().at);
         if (p.clipOpen)
             p.focusMetersNow = CarFocusAt(g_playheadMs, CameraAt(g_playheadMs));

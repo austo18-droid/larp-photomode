@@ -53,7 +53,12 @@ namespace vice
         std::uint64_t playheadMs = 0, durationMs = 0, inMs = 0, outMs = 0;
         bool paused = true;
         bool recording = false;
+        std::uint32_t recordingMs = 0; // how long the F4 recording runs
         std::uint32_t bufferMs = 0;
+        bool bufferOn = false;
+        std::string toast;             // the last save (or failure), for the on-screen indicator
+        bool toastGood = true;
+        std::uint32_t toastAgeMs = ~0u;
         float focusMetersNow = 0.0f; // what autofocus finds at the playhead (0: no car)
         std::vector<std::string> clips;
     };

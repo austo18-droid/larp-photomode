@@ -239,8 +239,54 @@ namespace
         });
     }
 
+    // Always on screen, whether the panel is shown or not: a blinking red
+    // REC with its time while an F4 recording runs, a quiet buffer note, and
+    // for four seconds the last save (green) or failure (red). Drawn in the
+    // overlay, after the export's capture: never in a video.
+    void DrawIndicator()
+    {
+        const vice::PanelState p = vice::GetPanelState();
+        const bool toast = p.toastAgeMs < 4000 && !p.toast.empty();
+        if (!p.recording && !toast && !p.bufferOn)
+            return;
+        const ImGuiIO& io = ImGui::GetIO();
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 24.0f, 24.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+        ImGui::SetNextWindowBgAlpha(p.recording || toast ? 0.65f : 0.25f);
+        const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings;
+        if (!ImGui::Begin("##vice_rec", nullptr, flags))
+        {
+            ImGui::End();
+            return;
+        }
+        const float scale = std::max(1.0f, io.DisplaySize.y / 1080.0f);
+        if (p.recording)
+        {
+            const bool lit = (GetTickCount64() / 500) % 2 == 0;
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            const float r = 7.0f * scale;
+            ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(at.x + r, at.y + ImGui::GetTextLineHeight() * 0.5f), r,
+                lit ? IM_COL32(235, 40, 40, 255) : IM_COL32(120, 20, 20, 255));
+            ImGui::Dummy(ImVec2(r * 2.0f + 4.0f, ImGui::GetTextLineHeight()));
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
+            ImGui::Text("REC  %s", Clock(p.recordingMs).c_str());
+            ImGui::PopStyleColor();
+        }
+        else if (p.bufferOn && !toast)
+            ImGui::TextDisabled("Replay buffer %s  (Shift+F4 saves)", Clock(p.bufferMs).c_str());
+        if (toast)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, p.toastGood ? ImVec4(0.35f, 0.95f, 0.5f, 1.0f) : ImVec4(1.0f, 0.4f, 0.35f, 1.0f));
+            ImGui::TextUnformatted(p.toast.c_str());
+            ImGui::PopStyleColor();
+        }
+        ImGui::End();
+    }
+
     void OnOverlay(effect_runtime* runtime)
     {
+        DrawIndicator();
         DrawPanel(runtime);
     }
 }
