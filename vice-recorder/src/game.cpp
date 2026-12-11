@@ -637,20 +637,10 @@ namespace vice::game
         g_camera = std::move(fn);
     }
 
-    // The camera the game draws with (its frame getter's frame), else the cached block.
+    // The main camera: the cached block (frame B, the getter's other frame, is
+    // the same; frame A is another camera, a close one in front of the player).
     bool ReadCamera(float (&rows)[4][4], float& fov)
     {
-        {
-            std::lock_guard<std::mutex> lock(g_drawnLock);
-            const ULONGLONG now = GetTickCount64();
-            for (const Drawn& d : g_drawn)
-                if (d.at && now - d.at < 500 && d.fov > 1.0f && d.fov < 170.0f)
-                {
-                    std::memcpy(rows, d.rows, sizeof(rows));
-                    fov = d.fov;
-                    return true;
-                }
-        }
         return g_base && Read(g_base + R("cam_mat_base"), rows) && Read(g_base + R("cam_fov_deg"), fov);
     }
 

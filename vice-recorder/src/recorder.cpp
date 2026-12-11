@@ -560,6 +560,24 @@ namespace
             g_clip->name.empty() ? "(buffer)" : g_clip->name.c_str(), static_cast<unsigned>(g_clip->frames.size()),
             g_clip->samples.size(), g_restore.size());
         vice::log::Line(text);
+        if (!g_gameCamera.empty())
+        {
+            const auto& a = g_gameCamera.front();
+            const auto& b = g_gameCamera.back();
+            float live[4][4];
+            float fov = 0.0f;
+            vice::game::ReadCamera(live, fov);
+            std::snprintf(text, sizeof(text), "playback: recorded camera %.1f %.1f %.1f -> %.1f %.1f %.1f; live camera %.1f %.1f %.1f; %zu markers",
+                a.position.x, a.position.y, a.position.z, b.position.x, b.position.y, b.position.z, live[3][0], live[3][1], live[3][2],
+                g_track.Keyframes().size());
+            vice::log::Line(text);
+            for (const cam::Keyframe& k : g_track.Keyframes())
+            {
+                std::snprintf(text, sizeof(text), "  marker at %llu ms, mode %u, pose %.1f %.1f %.1f", static_cast<unsigned long long>(k.timeMs),
+                    static_cast<unsigned>(k.cameraMode), k.pose.position.x, k.pose.position.y, k.pose.position.z);
+                vice::log::Line(text);
+            }
+        }
     }
 
     // The world at the playhead: entity matrices, clock and weather.
@@ -1733,8 +1751,23 @@ namespace
             }
             else if (g_trackEnabled && !g_track.Empty())
                 have = cam::EvaluateMarkers(g_track, static_cast<std::uint64_t>(g_playheadMs), MarkerScene(), view, &g_spring, dt, nullptr);
+            const char* source = g_freeCam ? "free" : have ? "markers" : "game";
             if (!have)
                 have = cam::EvaluateGame(g_gameCamera, static_cast<std::uint64_t>(g_playheadMs), view);
+            {
+                static ULONGLONG lastLog = 0;
+                if (now - lastLog > 1000)
+                {
+                    lastLog = now;
+                    float live[4][4];
+                    float fov = 0.0f;
+                    vice::game::ReadCamera(live, fov);
+                    char line[200];
+                    std::snprintf(line, sizeof(line), "playback %.0f ms: %s camera %.1f %.1f %.1f (%s); drawn %.1f %.1f %.1f", g_playheadMs, source,
+                        view.position.x, view.position.y, view.position.z, have ? "set" : "none", live[3][0], live[3][1], live[3][2]);
+                    vice::log::Line(line);
+                }
+            }
             if (have)
             {
                 const float focus[3] = {view.position.x, view.position.y, view.position.z};
